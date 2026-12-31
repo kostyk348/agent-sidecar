@@ -1,3 +1,9 @@
+<p align="center"><img src="docs/icon.svg" width="88" height="88" alt="agent-sidecar icon"></p>
+
+<p align="center"><img src="docs/banner.svg" alt="agent-sidecar" width="100%"></p>
+
+<p align="center"><img src="docs/badge-blood.svg" alt="Blood 0.0.28"> <img src="docs/badge-license.svg" alt="MITPA-1.3"> <img src="docs/badge-deps.svg" alt="std + pkg"></p>
+
 # agent-sidecar
 
 **One Blood binary, three backends for an AI agent — browser (page API + live CDP tabs), terminal, museum — over MCP stdio, with tool schemas derived from Blood types.**
