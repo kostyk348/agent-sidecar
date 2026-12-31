@@ -1,0 +1,105 @@
+/// MCP server: 14 tools across three backends, tool schemas derived from Blood types.
+namespace agent_sidecar
+
+fn tool_list() -> Vec<mcp.Tool> fails { mcp.Error } {
+    let tools = Vec.new<mcp.Tool>()
+    tools.push(mcp.Tool.new(
+        "web_markdown",
+        "Browser (blood-browser, needs: net): fetch a page and return clean Markdown.",
+        mcp.Schema.parse(WebArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "web_text",
+        "Browser (blood-browser, needs: net): fetch a page and return plain text.",
+        mcp.Schema.parse(WebArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "web_links",
+        "Browser (blood-browser, needs: net): fetch a page and return its links as a JSON array.",
+        mcp.Schema.parse(WebArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "web_extract",
+        "Browser (blood-browser, needs: net): fetch a page and pull structured data with CSS selectors.",
+        mcp.Schema.parse(ExtractArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "web_eval",
+        "Browser (blood-browser, needs: net): fetch a page and evaluate a JavaScript expression on it.",
+        mcp.Schema.parse(EvalArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "tadd_run",
+        "Terminal (tadd daemon, needs: unix-socket, clock): type a command line into a pane, wait for its OSC 133 block to finish, return its output and exit code.",
+        mcp.Schema.parse(TaddRunArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "tadd_blocks",
+        "Terminal (tadd daemon, needs: unix-socket): list command blocks of a session (newest first).",
+        mcp.Schema.parse(TaddBlocksArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "tadd_block",
+        "Terminal (tadd daemon, needs: unix-socket): one command block with its captured output.",
+        mcp.Schema.parse(TaddBlockArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "tadd_snap",
+        "Terminal (tadd daemon, needs: unix-socket): print a pane's screen text (or scrollback + screen).",
+        mcp.Schema.parse(TaddSnapArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "tadd_search",
+        "Terminal (tadd daemon, needs: unix-socket): search pane output (scrollback + screen).",
+        mcp.Schema.parse(TaddSearchArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "tadd_sessions",
+        "Terminal (tadd daemon, needs: unix-socket): list sessions.",
+        mcp.Schema.parse(EmptyArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "museum_search",
+        "Museum archive (needs: fs, read-only): search the Lost Tech Museum entries by case-insensitive substring.",
+        mcp.Schema.parse(MuseumSearchArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "museum_entry",
+        "Museum archive (needs: fs, read-only): one archive entry by id, with what/why/death/now/pitch.",
+        mcp.Schema.parse(MuseumEntryArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "museum_digests",
+        "Museum archive (needs: fs, read-only): digests present in the archive with entry counts.",
+        mcp.Schema.parse(EmptyArgs.input_schema())?,
+    ))
+    tools
+}
+
+/// Run the stdio MCP loop until stdin closes; returns the process exit code.
+pub fn serve_mcp(cfg: Config) -> u8 needs { std.sys.Stdio, http.Client, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    try {
+        let catalog: mcp.Catalog = mcp.Catalog.new(tools: tool_list()?)?
+        let session: mcp.Session = mcp.Session.new(mcp.Session.Config.new("agent-sidecar", VERSION.clone()), move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool { call } => {
+                    let out: mcp.Tool.Result = run_tool(cfg, call)
+                    let _ = session.reply_tool(call.id, move out)
+                }
+                _ => ()
+            }
+        }
+        0u8
+    } catch {
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("agent-sidecar mcp: $message")
+            1u8
+        }
+        mcp.stdio.Error { message, .. } => {
+            std.sys.Stdio.eprintln("agent-sidecar mcp: $message")
+            1u8
+        }
+    }
+}

@@ -1,0 +1,253 @@
+/// ToolSchema — a Blood derive that turns a struct into a JSON Schema object at compile time.
+///
+/// MCP (and most tool protocols) ask for a hand-written JSON Schema string next to the
+/// typed arguments. On Blood the arguments are already a type: mark the struct
+/// `@derive(std.Json, agent_sidecar.ToolSchema)` and the schema is generated from its fields —
+/// field names, JSON types (str / bool / integers / floats / Option<T> / Vec<T>),
+/// `required` (everything that is not `Option<..>`) and per-field `///` doc comments
+/// as `description`. No duplicated schema text, no drift between docs and decoder.
+namespace agent_sidecar
+
+/// An error message carried in `Result<_, Fail>` (a struct error so tests can `?` it).
+@derive(std.Eq)
+pub struct Fail {
+    pub message: str,
+}
+
+/// Build a `Fail` from a message.
+pub fn fail_msg(m: str) -> Fail {
+    Fail { message: m.clone() }
+}
+
+/// Field attributes accepted by `@derive(ToolSchema)`: `@ToolSchema(json_type: "object")`.
+pub struct ToolAttrs {
+    /// Overrides the JSON Schema type emitted for the field (default: inferred from the Blood type).
+    pub json_type: str = "",
+}
+
+/// Derive `input_schema() -> str`: the JSON Schema of the struct as an MCP tool input object.
+@deriver(agent_sidecar.derive_tool_schema, attrs: agent_sidecar.ToolAttrs)
+pub trait agent_sidecar.ToolSchema {
+    /// JSON Schema object for this struct (`{"type":"object","properties":{...},"required":[...]}`).
+    fn input_schema() -> str;
+}
+
+/// JSON-escape a string for embedding in the generated schema literal.
+fn schema_escape(s: str) -> str {
+    let out = ""
+    let chars = s.chars()
+    for c in chars {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else if c == 13u32 {
+            out.push("\\r")
+        } else if c == 9u32 {
+            out.push("\\t")
+        } else if c < 32u32 {
+            out.push(" ")
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out
+}
+
+/// JSON Schema type for a field's type node (`Option<T>` unwraps to `T`).
+fn schema_type(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    match std.meta.ty_node(s, ty) {
+        .Str => "{\"type\":\"string\"}",
+        .Bool => "{\"type\":\"boolean\"}",
+        .Scalar { kind } => match kind {
+            .F32 | .F64 | .F16 => "{\"type\":\"number\"}",
+            _ => "{\"type\":\"integer\"}",
+        },
+        .Named { def, args } => {
+            let path: str = std.meta.def_info(s, def).path
+            if path == "std.Option" && args.len() == 1u64 {
+                schema_type(s, args[0])
+            } else if (path == "std.Vec" || path == "std.buf") && args.len() == 1u64 {
+                let inner: str = schema_type(s, args[0])
+                let o = "{\"type\":\"array\",\"items\":"
+                o.push(inner)
+                o.push("}")
+                o
+            } else if path == "str" {
+                "{\"type\":\"string\"}"
+            } else {
+                "{\"type\":\"object\"}"
+            }
+        },
+        .Slice { elem } => {
+            let inner: str = schema_type(s, elem)
+            let o = "{\"type\":\"array\",\"items\":"
+            o.push(inner)
+            o.push("}")
+            o
+        },
+        .Array { elem, .. } => {
+            let inner: str = schema_type(s, elem)
+            let o = "{\"type\":\"array\",\"items\":"
+            o.push(inner)
+            o.push("}")
+            o
+        },
+        _ => "{}",
+    }
+}
+
+/// `@ToolSchema(json_type: "object")` override, or the empty string.
+fn attr_json_type(attrs: Vec<std.meta.AttrArg>) -> str {
+    try {
+        std.meta.attr_str(attrs, "json_type", "")?
+    } catch {
+        std.meta.Refused { .. } => "",
+    }
+}
+
+fn schema_is_optional(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    std.meta.is_instance(s, ty, "std.Option", 1)
+}
+
+/// Build the whole JSON Schema string for a struct's fields at compile time.
+fn schema_build(s: std.meta.Schema, fields: std.Vec<std.meta.Field>) -> str {
+    let props = "{"
+    let required = "["
+    let first_prop = true
+    let first_req = true
+    for f in fields {
+        if f.private {
+            continue
+        }
+        let one = ""
+        let override_type: str = attr_json_type(f.attrs.clone())
+        if override_type.is_empty() {
+            one.push(schema_type(s, f.ty))
+        } else {
+            one.push("{\"type\":\"")
+            one.push(override_type)
+            one.push("\"}")
+        }
+        if !f.doc.is_empty() {
+            let doc: str = schema_escape(f.doc.trim())
+            // splice "description" into the object before its closing brace
+            let body_len: u64 = one.len() - 1u64
+            let body: str = one[0..body_len].clone()
+            let is_object: bool = body != "{"
+            let o = body
+            if is_object {
+                o.push(",")
+            }
+            o.push("\"description\":\"")
+            o.push(doc)
+            o.push("\"}")
+            one = o
+        }
+        if !first_prop {
+            props.push(",")
+        }
+        first_prop = false
+        props.push("\"")
+        props.push(f.name)
+        props.push("\":")
+        props.push(one)
+        if !schema_is_optional(s, f.ty) {
+            if !first_req {
+                required.push(",")
+            }
+            first_req = false
+            required.push("\"")
+            required.push(f.name)
+            required.push("\"")
+        }
+    }
+    props.push("}")
+    required.push("]")
+    let out = "{\"type\":\"object\",\"properties\":"
+    out.push(props)
+    out.push(",\"required\":")
+    out.push(required)
+    out.push("}")
+    out
+}
+
+/// Deriver for `@derive(agent_sidecar.ToolSchema)`: emits `input_schema() -> str` with a string
+/// literal built from the struct's fields at compile time.
+@budget(max_steps: 2000000)
+pub fn agent_sidecar.derive_tool_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info: std.meta.DefInfo = std.meta.def_info(s, s.target)
+    match info.shape {
+        std.meta.DefShape.Struct { linear: true, .. } => std.meta.DerivePlan.Refuse {
+            field: "",
+            reason: "ToolSchema expects a non-linear struct",
+        },
+        std.meta.DefShape.Struct { linear: false, fields } => {
+            let schema: str = schema_build(s, fields)
+            let b: std.meta.Builder = std.meta.builder(s)
+            let body: std.meta.Expr = std.meta.str_lit(mut b, schema)
+            let fns: std.Vec<std.meta.ImplFn> = [
+                std.meta.ImplFn {
+                    name: "input_schema",
+                    overflow: std.meta.OverflowMode.Default,
+                    body: body,
+                    always_inline: false,
+                },
+            ]
+            std.meta.emit(b, fns)
+        },
+        _ => std.meta.DerivePlan.Refuse {
+            field: "",
+            reason: "ToolSchema expects a struct",
+        },
+    }
+}
+
+/// Demo/tool argument structs used by the sidecar and by the tests below.
+@derive(std.Json, agent_sidecar.ToolSchema)
+struct DemoArgs {
+    /// Page URL (http or https)
+    pub url: str,
+    /// CSS selector to wait for after load
+    pub wait_for: Option<str>,
+    /// Render deadline in milliseconds
+    pub timeout_ms: Option<u64>,
+    /// Limit the output to this selector
+    pub selector: Option<str>,
+    /// Take a full-page screenshot
+    pub full_page: Option<bool>,
+    /// Link list to filter
+    pub tags: Option<Vec<str>>,
+}
+
+test "derive(ToolSchema) emits a JSON Schema from the Blood type" {
+    let schema: str = DemoArgs.input_schema()
+    assert schema == "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"Page URL (http or https)\"},\"wait_for\":{\"type\":\"string\",\"description\":\"CSS selector to wait for after load\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Render deadline in milliseconds\"},\"selector\":{\"type\":\"string\",\"description\":\"Limit the output to this selector\"},\"full_page\":{\"type\":\"boolean\",\"description\":\"Take a full-page screenshot\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Link list to filter\"}},\"required\":[\"url\"]}"
+}
+
+test "the derived schema parses as an MCP tool schema" {
+    let parsed: mcp.Schema = mcp.Schema.parse(DemoArgs.input_schema())?
+    assert parsed.as_str().len() > 10u64
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+struct SchemaEmptyArgs {
+    /// Query text
+    pub query: str,
+}
+
+test "a one-field tool keeps only its required field" {
+    assert SchemaEmptyArgs.input_schema() == "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Query text\"}},\"required\":[\"query\"]}"
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+struct NoRequiredArgs {
+    /// Only optional fields here
+    pub limit: Option<u64>,
+}
+
+test "all-optional tools have an empty required list" {
+    assert NoRequiredArgs.input_schema() == "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"description\":\"Only optional fields here\"}},\"required\":[]}"
+}

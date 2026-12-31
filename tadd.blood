@@ -1,0 +1,559 @@
+/// tadd backend: typed client for the tadd terminal daemon's line-delimited JSON-RPC over a Unix socket.
+/// Parameters and payloads are Blood structs (`@derive(std.Json)`); no hand-built JSON strings.
+namespace agent_sidecar
+
+/// `$TADD_SOCK`, else the first connectable candidate: `$XDG_RUNTIME_DIR/tadd/tadd.sock`,
+/// `~/.local/share/tadd/tadd.sock`, `/tmp/tadd-<euid>/tadd.sock`.
+pub fn tadd_default_sock() -> str needs { std.sys.Env, std.os.Libc } {
+    match std.sys.Env.var("TADD_SOCK") {
+        .Some(v) => if v.is_empty() { tadd_discover() } else { v.trim() },
+        .None => tadd_discover(),
+    }
+}
+
+fn tadd_can_connect(path: str) -> bool needs { std.os.Libc } {
+    let r: Result<Conn, Fail> = try {
+        .Ok(Conn { fd: std.os.unix_connect(path)? })
+    } catch {
+        std.os.Errno { .. } => .Err(fail_msg("no socket")),
+    }
+    match r {
+        .Ok(conn) => {
+            tadd_close(move conn)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+fn tadd_discover() -> str needs { std.sys.Env, std.os.Libc } {
+    match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(d) => if !d.is_empty() {
+            let p: str = std.path.join(d.trim(), "tadd/tadd.sock")
+            if tadd_can_connect(p.clone()) { return p }
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(h) => if !h.is_empty() {
+            let p: str = std.path.join(h.trim(), ".local/share/tadd/tadd.sock")
+            if tadd_can_connect(p.clone()) { return p }
+        },
+        .None => (),
+    }
+    tadd_tmp_sock()
+}
+
+fn tadd_runtime_sock() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(d) => if d.is_empty() { tadd_tmp_sock() } else { std.path.join(d.trim(), "tadd/tadd.sock") },
+        .None => tadd_tmp_sock(),
+    }
+}
+
+fn tadd_tmp_sock() -> str {
+    let uid: u32 = match std.os.current_euid() {
+        .Some(u) => u,
+        .None => 0,
+    }
+    "/tmp/tadd-$uid/tadd.sock"
+}
+
+/// One connection to the tadd daemon.
+pub struct Conn {
+    pub fd: std.os.Fd,
+}
+
+pub fn tadd_connect(sock: str) -> Result<Conn, Fail> needs { std.os.Libc } {
+    try {
+        .Ok(Conn { fd: std.os.unix_connect(sock)? })
+    } catch {
+        std.os.Errno { code } => {
+            let e = std.os.Errno { code: code }
+            .Err(fail_msg("cannot connect to tadd at $sock: ${e.message()} (is the tadd daemon running?)"))
+        }
+    }
+}
+
+pub fn tadd_close(move conn: Conn) needs { std.os.Libc } {
+    let Conn { fd } = conn
+    std.os.close_quiet(move fd)
+}
+
+fn response_id_is(line: str, id: u64) -> bool {
+    try {
+        let c = std.json.Cursor.new(line)
+        let got: Option<u64> = c.opt_u64("id")?
+        match got {
+            .Some(v) => v == id,
+            .None => false,
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+fn take_lines(acc: std.bytes.Bytes) -> (Vec<str>, std.bytes.Bytes) {
+    let lines = Vec.new<str>()
+    let rest = std.bytes.Bytes.new()
+    let view: [u8] = acc.view_of()
+    let start: u64 = 0
+    let start = start
+    let i: u64 = 0
+    while i < view.len() {
+        if view[i] == 10u8 {
+            let text = std.text.from_utf8_slice(view[start..i]) ?? ""
+            lines.push(text.trim())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < view.len() {
+        rest.push_bytes(view[start..view.len()])
+    }
+    (lines, rest)
+}
+
+/// Send one request (`method` + params JSON) and return the raw `data` JSON text.
+pub fn tadd_call(conn: Conn, method: str, params: str) -> Result<str, Fail> needs { std.os.Libc } {
+    let line = "{\"id\":1,\"method\":"
+    line.push(std.json.encode(method))
+    line.push(",\"params\":")
+    line.push(params)
+    line.push("}\n")
+    try {
+        std.os.send_all(conn.fd, line)?
+    } catch {
+        std.os.Errno { .. } => { return .Err(fail_msg("cannot write to the tadd daemon")) }
+    }
+    let buf: [u8; 65536] = [0u8; 65536]
+    let acc = std.bytes.Bytes.new()
+    let rounds: u64 = 0
+    while rounds < 100_000 {
+        rounds += 1
+        let got: u64 = try {
+            std.os.recv(conn.fd, mut buf)?
+        } catch {
+            std.os.Errno { .. } => { return .Err(fail_msg("cannot read from the tadd daemon")) }
+        }
+        if got == 0 {
+            return .Err(fail_msg("tadd daemon closed the connection"))
+        }
+        acc.push_bytes(buf[0..got])
+        let (lines, rest) = take_lines(acc)
+        acc = rest
+        for ln in lines {
+            if !ln.is_empty() && response_id_is(ln, 1) {
+                return unwrap_response(ln)
+            }
+        }
+    }
+    .Err(fail_msg("no response from the tadd daemon"))
+}
+
+/// `ok: true` -> raw `data` JSON, `ok: false` -> the error text.
+fn unwrap_response(line: str) -> Result<str, Fail> {
+    try {
+        let c = std.json.Cursor.new(line)
+        let ok: bool = c.opt_bool("ok")? ?? false
+        if !ok {
+            let msg: str = c.opt_str("error")? ?? "unknown error"
+            return .Err(fail_msg(msg.clone()))
+        }
+        let data: Option<std.json.Cursor> = c.opt_field("data")?
+        match data {
+            .Some(d) => {
+                let raw: [u8] = d.raw()?
+                .Ok(std.text.from_utf8_slice(raw)?)
+            }
+            .None => .Ok("null"),
+        }
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg("tadd sent invalid JSON")),
+        std.Malformed { .. } => .Err(fail_msg("tadd sent invalid UTF-8")),
+    }
+}
+
+// ---------------------------------------------------------------- typed params
+
+@derive(std.Json)
+struct Empty {}
+
+@derive(std.Json)
+struct SessionParams {
+    pub session: str,
+    @std.Json(omit_empty: true) pub pane: Option<u64>,
+    @std.Json(omit_empty: true) pub limit: Option<u64>,
+}
+
+@derive(std.Json)
+struct SnapshotParams {
+    pub session: str,
+    pub pane: u64,
+    pub scrollback: bool,
+}
+
+@derive(std.Json)
+struct InputParams {
+    pub session: str,
+    pub pane: u64,
+    pub data: Vec<u8>,
+}
+
+@derive(std.Json)
+struct BlockGetParams {
+    pub session: str,
+    pub id: str,
+}
+
+@derive(std.Json)
+struct SearchParams {
+    pub session: str,
+    pub query: str,
+    @std.Json(omit_empty: true) pub pane: Option<u64>,
+    @std.Json(omit_empty: true) pub limit: Option<u64>,
+}
+
+// ---------------------------------------------------------------- typed payloads
+
+@derive(std.Json)
+pub struct BlockRow {
+    pub id: str,
+    pub pane: u64 = 0,
+    pub cmd: str = "",
+    pub exit_code: Option<i64>,
+    pub duration_ms: Option<u64>,
+    pub running: bool = false,
+    pub output_lines: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct BlocksResult {
+    pub blocks: Vec<BlockRow>,
+    pub total: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct BlockDetail {
+    pub id: str,
+    pub pane: u64 = 0,
+    pub cmd: str = "",
+    pub exit_code: Option<i64>,
+    pub duration_ms: Option<u64>,
+    pub running: bool = false,
+    pub output_lines: u64 = 0,
+    pub output: Option<str>,
+}
+
+@derive(std.Json)
+pub struct SessionRow {
+    pub name: str,
+    pub cols: u64 = 0,
+    pub rows: u64 = 0,
+    pub alive: bool = false,
+    pub pid: i64 = 0,
+    pub shell: str = "",
+    pub title: str = "",
+    pub panes: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct SessionList {
+    pub sessions: Vec<SessionRow>,
+}
+
+@derive(std.Json)
+pub struct SearchMatch {
+    pub pane: u64 = 0,
+    pub line: u64 = 0,
+    pub text: str = "",
+    pub scrollback: Option<bool>,
+}
+
+@derive(std.Json)
+pub struct SearchResult {
+    pub matches: Vec<SearchMatch>,
+    pub total: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Cell {
+    pub ch: str = " ",
+    pub a: Option<u64>,
+}
+
+@derive(std.Json)
+pub struct SnapshotFrame {
+    pub cols: u64 = 0,
+    pub rows: u64 = 0,
+    pub cells: Vec<Cell>,
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub frame: SnapshotFrame,
+    pub scrollback_text: Option<str>,
+}
+
+/// The outcome of `tadd_run`.
+pub struct RunResult {
+    pub output: str,
+    pub exit_code: i64,
+}
+
+// ---------------------------------------------------------------- typed calls
+
+fn decode<T: std.Json>(data: str) -> Result<T, Fail> {
+    try {
+        .Ok(std.json.decode<T>(data)?)
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg("tadd sent an unexpected payload")),
+    }
+}
+
+pub fn tadd_ping(conn: Conn) -> Result<str, Fail> needs { std.os.Libc } {
+    tadd_call(conn, "ping", std.json.encode(Empty {}))
+}
+
+pub fn tadd_sessions(conn: Conn) -> Result<Vec<SessionRow>, Fail> needs { std.os.Libc } {
+    match tadd_call(conn, "session.list", std.json.encode(Empty {})) {
+        .Ok(data) => match decode<SessionList>(data) {
+            .Ok(l) => .Ok(l.sessions),
+            .Err(e) => .Err(e),
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn tadd_blocks(conn: Conn, session: str, pane: Option<u64>, limit: Option<u64>) -> Result<Vec<BlockRow>, Fail> needs { std.os.Libc } {
+    let p = SessionParams { session: session.clone(), pane: pane, limit: limit }
+    match tadd_call(conn, "blocks.list", std.json.encode(p)) {
+        .Ok(data) => match decode<BlocksResult>(data) {
+            .Ok(l) => .Ok(l.blocks),
+            .Err(e) => .Err(e),
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn tadd_block(conn: Conn, session: str, id: str) -> Result<BlockDetail, Fail> needs { std.os.Libc } {
+    let p = BlockGetParams { session: session.clone(), id: id.clone() }
+    match tadd_call(conn, "block.get", std.json.encode(p)) {
+        .Ok(data) => decode<BlockDetail>(data),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn tadd_snapshot(conn: Conn, session: str, pane: u64, scrollback: bool) -> Result<Snapshot, Fail> needs { std.os.Libc } {
+    let p = SnapshotParams { session: session.clone(), pane: pane, scrollback: scrollback }
+    match tadd_call(conn, "snapshot", std.json.encode(p)) {
+        .Ok(data) => decode<Snapshot>(data),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn tadd_search(conn: Conn, session: str, query: str, pane: Option<u64>, limit: Option<u64>) -> Result<SearchResult, Fail> needs { std.os.Libc } {
+    let p = SearchParams { session: session.clone(), query: query.clone(), pane: pane, limit: limit }
+    match tadd_call(conn, "search", std.json.encode(p)) {
+        .Ok(data) => decode<SearchResult>(data),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn tadd_input(conn: Conn, session: str, pane: u64, text: str, enter: bool) -> Result<str, Fail> needs { std.os.Libc } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let data: Vec<u8> = if enter {
+        let d = bytes
+        d.push(13u8)
+        d
+    } else {
+        bytes
+    }
+    let p = InputParams { session: session.clone(), pane: pane, data: data }
+    tadd_call(conn, "input", std.json.encode(p))
+}
+
+/// The prompt block waiting for input: `running == true` and an empty `cmd`.
+fn prompt_block(conn: Conn, session: str, pane: u64) -> Result<Option<str>, Fail> needs { std.os.Libc } {
+    match tadd_blocks(conn, session, .Some(pane), .Some(5u64)) {
+        .Ok(rows) => {
+            for r in rows {
+                if r.running && r.cmd.is_empty() {
+                    return .Ok(.Some(r.id.clone()))
+                }
+            }
+            .Ok(.None)
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Send `cmd` to the pane, wait for its OSC 133 block to finish, return its output and exit code.
+pub fn tadd_run(conn: Conn, session: str, pane: u64, cmd: str, timeout_ms: u64) -> Result<RunResult, Fail> needs { std.os.Libc, std.sys.Clock } {
+    let bid: str = match prompt_block(conn, session, pane) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => {
+            return .Err(fail_msg("session '$session' pane $pane has no waiting prompt block: the shell needs OSC 133 integration (source shell/tadd.bash)"))
+        }
+        .Err(e) => { return .Err(e) }
+    }
+    match tadd_input(conn, session, pane, cmd, true) {
+        .Ok(_) => (),
+        .Err(e) => { return .Err(e) }
+    }
+    let start: u64 = std.perf.now_ns()
+    loop {
+        std.time.sleep(std.time.millis(20))
+        match tadd_block(conn, session, bid) {
+            .Ok(d) => {
+                if !d.running {
+                    let code: i64 = match d.exit_code {
+                        .Some(c) => c,
+                        .None => 0,
+                    }
+                    let out = ""
+                    match d.output {
+                        .Some(o) => out.push(o),
+                        .None => (),
+                    }
+                    return .Ok(RunResult { output: out, exit_code: code })
+                }
+            }
+            .Err(e) => { return .Err(e) }
+        }
+        let now: u64 = std.perf.now_ns()
+        if (now - start) / 1_000_000 >= timeout_ms {
+            return .Err(fail_msg("timed out after ${timeout_ms} ms waiting for block ${bid} (cmd: ${cmd})"))
+        }
+    }
+}
+
+/// Plain text of a snapshot frame: cells -> rows, `WIDE_CONT` continuation cells skipped, trailing blanks trimmed.
+pub fn frame_text(frame: SnapshotFrame) -> str {
+    if frame.cols == 0u64 {
+        return ""
+    }
+    let lines = Vec.new<str>()
+    let row = ""
+    let col: u64 = 0
+    for cell in frame.cells {
+        let attrs: u64 = match cell.a {
+            .Some(a) => a,
+            .None => 0u64,
+        }
+        if (attrs & 512u64) == 0u64 {
+            row.push(cell.ch)
+        }
+        col += 1
+        if col >= frame.cols {
+            lines.push(std.text.trim_end(row))
+            row = ""
+            col = 0
+        }
+    }
+    if !row.is_empty() {
+        lines.push(std.text.trim_end(row))
+    }
+    let keep: u64 = lines.len()
+    while keep > 0 && lines[keep - 1].is_empty() {
+        keep -= 1
+    }
+    std.text.join(lines.slice(0, keep), "\n")
+}
+
+/// Render `tadd_blocks` rows as a table.
+pub fn render_blocks(rows: Vec<BlockRow>) -> str {
+    let out = ""
+    for r in rows {
+        let exit_s: str = match r.exit_code {
+            .Some(c) => "$c",
+            .None => "-",
+        }
+        let dur_s: str = match r.duration_ms {
+            .Some(d) => "${d}ms",
+            .None => "-",
+        }
+        out.push("${r.id}\t${r.pane}\t${exit_s}\t${dur_s}\t${r.cmd}\n")
+    }
+    out
+}
+
+/// Render a `BlockDetail` (header fields + output).
+pub fn render_block(d: BlockDetail) -> str {
+    let exit_s: str = match d.exit_code {
+        .Some(c) => "$c",
+        .None => "-",
+    }
+    let dur_s: str = match d.duration_ms {
+        .Some(v) => "${v}ms",
+        .None => "-",
+    }
+    let running_s: str = if d.running { "true" } else { "false" }
+    let out_s: str = match d.output {
+        .Some(o) => o,
+        .None => "",
+    }
+    let out = ""
+    out.push("id: ${d.id}\n")
+    out.push("pane: ${d.pane}\n")
+    out.push("cmd: ${d.cmd}\n")
+    out.push("exit: ${exit_s}\n")
+    out.push("duration_ms: ${dur_s}\n")
+    out.push("running: ${running_s}\n")
+    out.push("output_lines: ${d.output_lines}\n")
+    out.push("--- output ---\n")
+    out.push(out_s)
+    out
+}
+
+pub fn render_sessions(rows: Vec<SessionRow>) -> str {
+    let out = ""
+    for s in rows {
+        let alive_s: str = if s.alive { "alive" } else { "dead" }
+        out.push("${s.name}\t${s.cols}x${s.rows}\t${alive_s}\tpid=${s.pid}\t${s.shell}\t${s.title}\tpanes=${s.panes}\n")
+    }
+    out
+}
+
+pub fn render_search(r: SearchResult) -> str {
+    let out = ""
+    for m in r.matches {
+        out.push("${m.pane}\t${m.line}\t${m.text}\n")
+    }
+    out
+}
+
+test "typed params encode as the daemon expects" {
+    let p = SessionParams { session: "agent", pane: .None, limit: .Some(5u64) }
+    assert std.json.encode(p) == "{\"session\":\"agent\",\"limit\":5}"
+    let s = SnapshotParams { session: "agent", pane: 0, scrollback: false }
+    assert std.json.encode(s) == "{\"session\":\"agent\",\"pane\":0,\"scrollback\":false}"
+    let i = InputParams { session: "agent", pane: 0, data: [104u8, 105u8, 13u8].to_vec() }
+    assert std.json.encode(i) == "{\"session\":\"agent\",\"pane\":0,\"data\":[104,105,13]}"
+}
+
+test "typed payloads decode blocks and sessions" {
+    let blocks: BlocksResult = std.json.decode<BlocksResult>("{\"blocks\":[{\"id\":\"p0-b3\",\"pane\":0,\"cmd\":\"echo hi\",\"exit_code\":0,\"duration_ms\":42,\"running\":false,\"output_lines\":1},{\"id\":\"p0-b4\",\"pane\":0,\"cmd\":\"\",\"exit_code\":null,\"running\":true}],\"total\":2}")?
+    assert blocks.total == 2u64
+    assert blocks.blocks.len() == 2u64
+    assert blocks.blocks[0].exit_code == .Some(0)
+    assert blocks.blocks[1].running
+    assert blocks.blocks[1].exit_code == .None
+    let list: SessionList = std.json.decode<SessionList>("{\"sessions\":[{\"name\":\"main\",\"cols\":120,\"rows\":32,\"alive\":true,\"pid\":42,\"shell\":\"/bin/bash\",\"title\":\"bash\",\"panes\":2}]}")?
+    assert list.sessions[0].name == "main"
+    assert list.sessions[0].panes == 2u64
+}
+
+test "typed payloads decode block detail, search and snapshot" {
+    let d: BlockDetail = std.json.decode<BlockDetail>("{\"id\":\"p0-b1\",\"pane\":0,\"cmd\":\"ls\",\"exit_code\":0,\"running\":false,\"output\":\"a\\nb\"}")?
+    assert d.output == .Some("a\nb")
+    let s: SearchResult = std.json.decode<SearchResult>("{\"matches\":[{\"pane\":0,\"line\":176,\"text\":\"hello\",\"scrollback\":false}],\"total\":1}")?
+    assert s.matches[0].text == "hello"
+    let snap: Snapshot = std.json.decode<Snapshot>("{\"frame\":{\"cols\":4,\"rows\":2,\"cells\":[{\"ch\":\"h\",\"a\":0},{\"ch\":\"i\",\"a\":0},{\"ch\":\" \",\"a\":0},{\"ch\":\" \",\"a\":0},{\"ch\":\"x\",\"a\":0},{\"ch\":\" \",\"a\":0},{\"ch\":\" \",\"a\":0},{\"ch\":\" \",\"a\":0}]}}")?
+    assert frame_text(snap.frame) == "hi\nx"
+}
+
+test "frame_text skips wide-char continuation cells" {
+    let snap: Snapshot = std.json.decode<Snapshot>("{\"frame\":{\"cols\":4,\"rows\":1,\"cells\":[{\"ch\":\"中\",\"a\":256},{\"ch\":\" \",\"a\":512},{\"ch\":\"a\",\"a\":0},{\"ch\":\" \",\"a\":0}]}}")?
+    assert frame_text(snap.frame) == "中a"
+}

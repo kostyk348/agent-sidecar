@@ -1,0 +1,186 @@
+/// agent-sidecar — one Blood binary, three backends for an AI agent (browser, terminal, museum),
+/// exposed over MCP stdio with tool schemas derived from Blood types.
+namespace agent_sidecar
+
+const VERSION: str = "0.1.0"
+
+const USAGE: str = """
+agent-sidecar — one Blood binary, three backends for an AI agent, over MCP stdio
+
+Usage:
+  agent-sidecar mcp                                         run the MCP server on stdio (14 tools)
+  agent-sidecar doctor                                      check the three backends
+  agent-sidecar museum QUERY [--digest D] [--limit N]       search the museum archive
+  agent-sidecar help | --version
+
+Tools:
+  browser (blood-browser HTTP API)  web_markdown, web_text, web_links, web_extract, web_eval
+  terminal (tadd daemon, UDS)       tadd_run, tadd_blocks, tadd_block, tadd_snap, tadd_search, tadd_sessions
+  museum archive (read-only FS)     museum_search, museum_entry, museum_digests
+
+Environment:
+  SIDECAR_BROWSER    blood-browser page API (default http://127.0.0.1:9223)
+  SIDECAR_TADD_SOCK  tadd daemon socket (default $$TADD_SOCK or the standard tadd paths)
+  SIDECAR_MUSEUM     museum archive api/entries.json (default the local lost-tech-museum checkout)
+"""
+
+fn resolve_config() -> Config needs { std.sys.Env, std.os.Libc } {
+    let browser: str = match std.sys.Env.var("SIDECAR_BROWSER") {
+        .Some(v) => if v.is_empty() { DEFAULT_BROWSER } else { v.trim() },
+        .None => DEFAULT_BROWSER,
+    }
+    let sock: str = match std.sys.Env.var("SIDECAR_TADD_SOCK") {
+        .Some(v) => if v.is_empty() { tadd_default_sock() } else { v.trim() },
+        .None => tadd_default_sock(),
+    }
+    let museum: str = match std.sys.Env.var("SIDECAR_MUSEUM") {
+        .Some(v) => if v.is_empty() { DEFAULT_MUSEUM } else { v.trim() },
+        .None => DEFAULT_MUSEUM,
+    }
+    Config { browser: browser, tadd_sock: sock, museum: museum }
+}
+
+/// Check all three backends; each line starts with `OK` or `FAIL`.
+fn doctor(cfg: Config) -> Result<str, Fail> needs { http.Client, std.os.Libc, std.sys.Fs } {
+    let out = ""
+    match health(cfg.browser) {
+        .Ok(body) => out.push("browser :9223   -> OK ${body.trim()}\n"),
+        .Err(e) => out.push("browser :9223   -> FAIL ${e.message}\n"),
+    }
+    match tadd_connect(cfg.tadd_sock) {
+        .Ok(conn) => {
+            let r: Result<str, Fail> = tadd_ping(conn)
+            tadd_close(move conn)
+            match r {
+                .Ok(_) => out.push("tadd daemon     -> OK pong\n"),
+                .Err(e) => out.push("tadd daemon     -> FAIL ${e.message}\n"),
+            }
+        }
+        .Err(e) => out.push("tadd daemon     -> FAIL ${e.message}\n"),
+    }
+    match museum_load(cfg.museum) {
+        .Ok(file) => {
+            let n: u64 = file.entries.len()
+            out.push("museum archive  -> OK ${n} entries\n")
+        }
+        .Err(e) => out.push("museum archive  -> FAIL ${e.message}\n"),
+    }
+    .Ok(out)
+}
+
+/// `agent-sidecar museum QUERY [--digest D] [--limit N]`
+fn museum_cli(cfg: Config, args: Vec<str>) -> Result<str, Fail> needs { std.sys.Fs } {
+    let query = Vec.new<str>()
+    let digest: Option<str> = .None
+    let limit: u64 = 10u64
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--digest" {
+            if i + 1 < args.len() {
+                digest = .Some(args[i + 1].clone())
+                i += 2
+            } else {
+                return .Err(fail_msg("--digest needs a slug"))
+            }
+        } else if a == "--limit" {
+            if i + 1 < args.len() {
+                let parsed: Result<u64, Fail> = try {
+                    .Ok(std.num.parse_u64(args[i + 1])?)
+                } catch {
+                    std.Malformed { .. } => .Err(fail_msg("--limit expects a number")),
+                    std.Overflow { .. } => .Err(fail_msg("--limit is too large")),
+                }
+                limit = match parsed {
+                    .Ok(v) => v,
+                    .Err(e) => { return .Err(e) }
+                }
+                i += 2
+            } else {
+                return .Err(fail_msg("--limit needs a number"))
+            }
+        } else {
+            query.push(a)
+            i += 1
+        }
+    }
+    if query.len() == 0u64 {
+        return .Err(fail_msg("museum needs a query"))
+    }
+    let file: MuseumFile = museum_load(cfg.museum)?
+    let hits: Vec<Hit> = museum_search(file, std.text.join(query, " "), digest, limit)
+    if hits.len() == 0u64 {
+        return .Ok("no hits\n")
+    }
+    let out = ""
+    for h in hits {
+        out.push(render_hit(h))
+    }
+    .Ok(out)
+}
+
+fn emit(text: str) -> u8 needs { std.sys.Stdio } {
+    if text.is_empty() {
+        return 0u8
+    }
+    try {
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        tls.Unaudited,
+    } {
+        let args: Vec<str> = std.os.args()
+        let cfg: Config = resolve_config()
+        let cmd: str = if args.len() > 0u64 { args[0].clone() } else { "" }
+        if cmd == "mcp" {
+            return serve_mcp(cfg)
+        }
+        if cmd == "help" || cmd == "--help" || cmd == "-h" {
+            return emit(USAGE)
+        }
+        if cmd == "--version" || cmd == "-V" {
+            return emit("agent-sidecar ${VERSION}\n")
+        }
+        if cmd.is_empty() {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        }
+        if cmd == "doctor" {
+            match doctor(cfg) {
+                .Ok(text) => return emit(text),
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("agent-sidecar: ${e.message}")
+                    return 1u8
+                }
+            }
+        }
+        if cmd == "museum" {
+            let rest: Vec<str> = if args.len() > 1u64 { args.slice(1, args.len()) } else { Vec.new<str>() }
+            match museum_cli(cfg, rest) {
+                .Ok(text) => return emit(text),
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("agent-sidecar: ${e.message}")
+                    return 1u8
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("agent-sidecar: unknown command '$cmd' (try: agent-sidecar help)")
+        2u8
+    }
+}
+
+test "usage text mentions the three backends and all tools" {
+    assert std.text.contains(USAGE, "web_markdown")
+    assert std.text.contains(USAGE, "tadd_run")
+    assert std.text.contains(USAGE, "museum_search")
+}

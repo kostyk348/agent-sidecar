@@ -1,0 +1,165 @@
+/// Browser backend: typed client for blood-browser's HTTP page API (`POST /v1/*`).
+/// Requests are Blood structs encoded by `std.json` (`@derive(std.Json)`), not hand-written JSON.
+namespace agent_sidecar
+
+/// Where blood-browser's page API listens by default (`blood-browser serve --port 9223`).
+pub const DEFAULT_BROWSER: str = "http://127.0.0.1:9223"
+
+/// Request body for `/v1/*`. `@std.Json(omit_empty)` drops unset Option fields.
+@derive(std.Json)
+pub struct PageRequest {
+    pub url: str,
+    /// Ask for the JSON envelope (always true for the sidecar).
+    @std.Json(omit_empty: true) pub json: Option<bool>,
+    @std.Json(omit_empty: true) pub wait_for: Option<str>,
+    @std.Json(omit_empty: true) pub selector: Option<str>,
+    @std.Json(omit_empty: true) pub timeout_ms: Option<u64>,
+    @std.Json(omit_empty: true) pub script: Option<str>,
+    @std.Json(omit_empty: true) pub width: Option<u64>,
+    @std.Json(omit_empty: true) pub height: Option<u64>,
+    @std.Json(omit_empty: true) pub full_page: Option<bool>,
+}
+
+/// Extract request: `spec` is one raw JSON object (`field -> CSS selector`), kept verbatim.
+@derive(std.Json)
+pub struct ExtractRequest {
+    pub url: str,
+    @std.Json(raw: true) pub spec: str,
+    @std.Json(omit_empty: true) pub wait_for: Option<str>,
+    @std.Json(omit_empty: true) pub selector: Option<str>,
+    @std.Json(omit_empty: true) pub json: Option<bool>,
+}
+
+/// Decoded blood-browser JSON envelope.
+pub struct Reply {
+    pub ok: bool,
+    pub url: str,
+    pub status: u64,
+    pub title: str,
+    pub content: Option<str>,
+    pub data: str,
+    pub error_code: str,
+    pub error_message: str,
+}
+
+pub fn parse_reply(body: str) -> Reply fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let err_opt: Option<std.json.Cursor> = c.opt_field("error")?
+    if err_opt is .Some(e) {
+        let r = Reply {
+            ok: false,
+            url: "",
+            status: 0,
+            title: "",
+            content: .None,
+            data: "",
+            error_code: e.opt_str("code")? ?? "error",
+            error_message: e.opt_str("message")? ?? "",
+        }
+        return r
+    }
+    let data_opt: Option<std.json.Cursor> = c.opt_field("data")?
+    let data: str = if data_opt is .Some(d) {
+        std.text.from_utf8_slice(d.raw()?) ?? ""
+    } else {
+        ""
+    }
+    Reply {
+        ok: true,
+        url: c.opt_str("url")? ?? "",
+        status: c.opt_u64("status")? ?? 0,
+        title: c.opt_str("title")? ?? "",
+        content: c.opt_str("content")?,
+        data: data,
+        error_code: "",
+        error_message: "",
+    }
+}
+
+fn post(server: str, endpoint: str, body: str) -> Result<Reply, Fail> needs { http.Client } {
+    let url = "${server}/v1/${endpoint}"
+    let request = http.ClientRequest.post(url)
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { total_ms: 120_000 })
+        .with_max_response_bytes(48 * 1024 * 1024)
+    let resp: http.ClientResponse = try {
+        http.Client.execute(request)?
+    } catch {
+        http.ClientError.Request { kind, .. } => {
+            return .Err(fail_msg("cannot reach blood-browser at $server: ${kind} (is `blood-browser serve --port 9223` running?)"))
+        }
+        http.ClientError.Response { .. } => { return .Err(fail_msg("blood-browser at $server refused the request")) }
+    }
+    let text: str = resp.text() ?? ""
+    let parsed: Result<Reply, Fail> = try {
+        .Ok(parse_reply(text)?)
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg("blood-browser returned an invalid JSON envelope")),
+    }
+    parsed
+}
+
+/// `POST /v1/<endpoint>` with a typed `PageRequest`.
+pub fn page_call(server: str, endpoint: str, req: PageRequest) -> Result<Reply, Fail> needs { http.Client } {
+    let r = req
+    r.json = .Some(true)
+    post(server, endpoint, std.json.encode(r))
+}
+
+/// `POST /v1/extract` with a raw JSON `spec` object.
+pub fn extract_call(server: str, req: ExtractRequest) -> Result<Reply, Fail> needs { http.Client } {
+    let r = req
+    r.json = .Some(true)
+    post(server, "extract", std.json.encode(r))
+}
+
+/// `GET /health`.
+pub fn health(server: str) -> Result<str, Fail> needs { http.Client } {
+    let request = http.ClientRequest.get("${server}/health")
+        .with_timeout(http.ClientTimeout { total_ms: 5_000 })
+    let resp: http.ClientResponse = try {
+        http.Client.execute(request)?
+    } catch {
+        http.ClientError.Request { kind, .. } => { return .Err(fail_msg("cannot reach blood-browser at $server: ${kind}")) }
+        http.ClientError.Response { .. } => { return .Err(fail_msg("blood-browser at $server refused the request")) }
+    }
+    .Ok(resp.text() ?? "")
+}
+
+test "PageRequest encodes only set fields" {
+    let r = PageRequest {
+        url: "https://example.com",
+        json: .Some(true),
+        wait_for: .None,
+        selector: .Some(".main"),
+        timeout_ms: .Some(5000),
+        script: .None,
+        width: .None,
+        height: .None,
+        full_page: .None,
+    }
+    assert std.json.encode(r) == "{\"url\":\"https://example.com\",\"json\":true,\"selector\":\".main\",\"timeout_ms\":5000}"
+}
+
+test "ExtractRequest keeps spec as a raw JSON object" {
+    let r = ExtractRequest {
+        url: "https://example.com",
+        spec: "{\"about\":\"p\"}",
+        wait_for: .None,
+        selector: .None,
+        json: .Some(true),
+    }
+    assert std.json.encode(r) == "{\"url\":\"https://example.com\",\"spec\":{\"about\":\"p\"},\"json\":true}"
+}
+
+test "parse_reply reads content and data envelopes" {
+    let a = parse_reply("{\"url\":\"https://e/\",\"status\":200,\"title\":\"E\",\"content\":\"# Hi\"}")?
+    assert a.ok
+    assert a.content == .Some("# Hi")
+    let b = parse_reply("{\"url\":\"https://e/\",\"status\":200,\"data\":[1,2]}")?
+    assert b.ok
+    assert b.data == "[1,2]"
+    let c = parse_reply("{\"error\":{\"code\":\"dns_failed\",\"message\":\"no address\"}}")?
+    assert !c.ok
+    assert c.error_code == "dns_failed"
+}

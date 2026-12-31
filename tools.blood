@@ -1,0 +1,433 @@
+/// Tools: the three backends (browser, tadd, museum) as MCP tools with schemas derived from Blood types.
+namespace agent_sidecar
+
+/// Runtime configuration of the sidecar (resolved from the environment in `main`).
+pub struct Config {
+    pub browser: str,
+    pub tadd_sock: str,
+    pub museum: str,
+}
+
+// ---------------------------------------------------------------- argument structs
+// Each struct is the single source of truth: `@derive(std.Json)` decodes the call,
+// `@derive(agent_sidecar.ToolSchema)` generates the JSON Schema (field types, required, /// docs).
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct WebArgs {
+    /// Page URL (http or https)
+    pub url: str,
+    /// CSS selector to wait for after load
+    pub wait_for: Option<str>,
+    /// Limit the output to this CSS selector
+    pub selector: Option<str>,
+    /// Render deadline in milliseconds
+    pub timeout_ms: Option<u64>,
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct ExtractArgs {
+    /// Page URL (http or https)
+    pub url: str,
+    /// Map of field name to CSS selector (JSON object)
+    @ToolSchema(json_type: "object")
+    @std.Json(raw: true)
+    pub spec: str,
+    /// CSS selector to wait for after load
+    pub wait_for: Option<str>,
+    /// Limit extraction to this CSS selector
+    pub selector: Option<str>,
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct EvalArgs {
+    /// Page URL (http or https)
+    pub url: str,
+    /// JavaScript expression evaluated on the page
+    pub script: str,
+    /// CSS selector to wait for after load
+    pub wait_for: Option<str>,
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct TaddRunArgs {
+    /// Shell command line typed into the pane (Enter is sent)
+    pub cmd: str,
+    /// tadd session name (default main)
+    pub session: Option<str>,
+    /// tadd pane id (default 0)
+    pub pane: Option<u64>,
+    /// Wait timeout in milliseconds (default 120000)
+    pub timeout_ms: Option<u64>,
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct TaddBlocksArgs {
+    /// tadd session name (default main)
+    pub session: Option<str>,
+    /// Restrict to one pane
+    pub pane: Option<u64>,
+    /// Maximum blocks (newest first, default 20)
+    pub limit: Option<u64>,
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct TaddBlockArgs {
+    /// Block id, e.g. p0-b7
+    pub id: str,
+    /// tadd session name (default main)
+    pub session: Option<str>,
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct TaddSnapArgs {
+    /// tadd session name (default main)
+    pub session: Option<str>,
+    /// tadd pane id (default 0)
+    pub pane: Option<u64>,
+    /// Include scrollback + screen plain text instead of just the screen
+    pub scrollback: Option<bool>,
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct TaddSearchArgs {
+    /// Case-insensitive substring to search for in pane output
+    pub query: str,
+    /// tadd session name (default main)
+    pub session: Option<str>,
+    /// Restrict to one pane
+    pub pane: Option<u64>,
+    /// Maximum matches (default 50)
+    pub limit: Option<u64>,
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct EmptyArgs {
+    /// Unused; present so the schema is an object
+    pub unused: Option<str>,
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct MuseumSearchArgs {
+    /// Text to look for (case-insensitive) in the archive
+    pub query: str,
+    /// Restrict to one digest slug (lost-ideas-1980s-2000s, rfc-graveyard, portfolio-review)
+    pub digest: Option<str>,
+    /// Maximum hits (default 10)
+    pub limit: Option<u64>,
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct MuseumEntryArgs {
+    /// Entry id, e.g. tron, set, doc-generator
+    pub id: str,
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn arg_or(v: Option<str>, fallback: str) -> str {
+    match v {
+        .Some(s) => s.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+fn arg_num(v: Option<u64>, fallback: u64) -> u64 {
+    match v {
+        .Some(n) => n,
+        .None => fallback,
+    }
+}
+
+fn arg_flag(v: Option<bool>, fallback: bool) -> bool {
+    match v {
+        .Some(b) => b,
+        .None => fallback,
+    }
+}
+
+pub fn decode_args<T: std.Json>(call: mcp.Tool.Call) -> Result<T, Fail> {
+    try {
+        .Ok(call.decode<T>()?)
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg("bad arguments")),
+    }
+}
+
+fn web_content(cfg: Config, endpoint: str, args: WebArgs) -> Result<str, Fail> needs { http.Client } {
+    let req = PageRequest {
+        url: args.url.clone(),
+        json: .Some(true),
+        wait_for: args.wait_for.clone(),
+        selector: args.selector.clone(),
+        timeout_ms: args.timeout_ms.clone(),
+        script: .None,
+        width: .None,
+        height: .None,
+        full_page: .None,
+    }
+    match page_call(cfg.browser, endpoint, req) {
+        .Ok(r) => if !r.ok {
+            .Err(fail_msg("${r.error_code}: ${r.error_message}"))
+        } else {
+            .Ok(match r.content {
+                .Some(c) => c,
+                .None => "",
+            })
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+fn web_data(cfg: Config, endpoint: str, req: PageRequest) -> Result<str, Fail> needs { http.Client } {
+    match page_call(cfg.browser, endpoint, req) {
+        .Ok(r) => if !r.ok {
+            .Err(fail_msg("${r.error_code}: ${r.error_message}"))
+        } else {
+            .Ok(r.data)
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+// ---------------------------------------------------------------- tool handlers
+
+fn tool_web_markdown(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { http.Client } {
+    match decode_args<WebArgs>(call) {
+        .Ok(a) => web_content(cfg, "markdown", a),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_web_text(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { http.Client } {
+    match decode_args<WebArgs>(call) {
+        .Ok(a) => web_content(cfg, "text", a),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_web_links(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { http.Client } {
+    match decode_args<WebArgs>(call) {
+        .Ok(a) => {
+            let req = PageRequest {
+                url: a.url.clone(),
+                json: .Some(true),
+                wait_for: a.wait_for.clone(),
+                selector: a.selector.clone(),
+                timeout_ms: a.timeout_ms.clone(),
+                script: .None,
+                width: .None,
+                height: .None,
+                full_page: .None,
+            }
+            web_data(cfg, "links", req)
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_web_extract(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { http.Client } {
+    match decode_args<ExtractArgs>(call) {
+        .Ok(a) => {
+            let req = ExtractRequest {
+                url: a.url.clone(),
+                spec: a.spec.clone(),
+                wait_for: a.wait_for.clone(),
+                selector: a.selector.clone(),
+                json: .Some(true),
+            }
+            match extract_call(cfg.browser, req) {
+                .Ok(r) => if !r.ok {
+                    .Err(fail_msg("${r.error_code}: ${r.error_message}"))
+                } else {
+                    .Ok(r.data)
+                },
+                .Err(e) => .Err(e),
+            }
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_web_eval(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { http.Client } {
+    match decode_args<EvalArgs>(call) {
+        .Ok(a) => {
+            let req = PageRequest {
+                url: a.url.clone(),
+                json: .Some(true),
+                wait_for: a.wait_for.clone(),
+                selector: .None,
+                timeout_ms: .None,
+                script: .Some(a.script.clone()),
+                width: .None,
+                height: .None,
+                full_page: .None,
+            }
+            web_data(cfg, "evaluate", req)
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_tadd_run(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { std.os.Libc, std.sys.Clock } {
+    let a: TaddRunArgs = decode_args<TaddRunArgs>(call)?
+    let session: str = arg_or(a.session, "main")
+    let pane: u64 = arg_num(a.pane, 0u64)
+    let timeout: u64 = arg_num(a.timeout_ms, 120_000u64)
+    let conn: Conn = tadd_connect(cfg.tadd_sock)?
+    let res: Result<RunResult, Fail> = tadd_run(conn, session, pane, a.cmd, timeout)
+    tadd_close(move conn)
+    match res {
+        .Ok(r) => {
+            let out = r.output.clone()
+            if !out.is_empty() && !out.ends_with("\n") {
+                out.push("\n")
+            }
+            out.push("[exit ${r.exit_code}]\n")
+            .Ok(out)
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_tadd_blocks(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { std.os.Libc } {
+    let a: TaddBlocksArgs = decode_args<TaddBlocksArgs>(call)?
+    let conn: Conn = tadd_connect(cfg.tadd_sock)?
+    let res: Result<Vec<BlockRow>, Fail> = tadd_blocks(conn, arg_or(a.session, "main"), a.pane, .Some(arg_num(a.limit, 20u64)))
+    tadd_close(move conn)
+    match res {
+        .Ok(rows) => .Ok(render_blocks(rows)),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_tadd_block(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { std.os.Libc } {
+    let a: TaddBlockArgs = decode_args<TaddBlockArgs>(call)?
+    let conn: Conn = tadd_connect(cfg.tadd_sock)?
+    let res: Result<BlockDetail, Fail> = tadd_block(conn, arg_or(a.session, "main"), a.id)
+    tadd_close(move conn)
+    match res {
+        .Ok(d) => .Ok(render_block(d)),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_tadd_snap(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { std.os.Libc } {
+    let a: TaddSnapArgs = decode_args<TaddSnapArgs>(call)?
+    let scrollback: bool = arg_flag(a.scrollback, false)
+    let conn: Conn = tadd_connect(cfg.tadd_sock)?
+    let res: Result<Snapshot, Fail> = tadd_snapshot(conn, arg_or(a.session, "main"), arg_num(a.pane, 0u64), scrollback)
+    tadd_close(move conn)
+    match res {
+        .Ok(s) => if scrollback {
+            .Ok(match s.scrollback_text {
+                .Some(t) => t,
+                .None => "",
+            })
+        } else {
+            .Ok(frame_text(s.frame))
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_tadd_search(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { std.os.Libc } {
+    let a: TaddSearchArgs = decode_args<TaddSearchArgs>(call)?
+    let conn: Conn = tadd_connect(cfg.tadd_sock)?
+    let res: Result<SearchResult, Fail> = tadd_search(conn, arg_or(a.session, "main"), a.query, a.pane, .Some(arg_num(a.limit, 50u64)))
+    tadd_close(move conn)
+    match res {
+        .Ok(r) => .Ok(render_search(r)),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_tadd_sessions(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { std.os.Libc } {
+    let _a: EmptyArgs = decode_args<EmptyArgs>(call)?
+    let conn: Conn = tadd_connect(cfg.tadd_sock)?
+    let res: Result<Vec<SessionRow>, Fail> = tadd_sessions(conn)
+    tadd_close(move conn)
+    match res {
+        .Ok(rows) => .Ok(render_sessions(rows)),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_museum_search(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { std.sys.Fs } {
+    let a: MuseumSearchArgs = decode_args<MuseumSearchArgs>(call)?
+    let file: MuseumFile = museum_load(cfg.museum)?
+    let hits: Vec<Hit> = museum_search(file, a.query, a.digest, arg_num(a.limit, 10u64))
+    if hits.len() == 0u64 {
+        return .Ok("no hits\n")
+    }
+    let out = ""
+    for h in hits {
+        out.push(render_hit(h))
+    }
+    .Ok(out)
+}
+
+fn tool_museum_entry(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { std.sys.Fs } {
+    let a: MuseumEntryArgs = decode_args<MuseumEntryArgs>(call)?
+    let file: MuseumFile = museum_load(cfg.museum)?
+    match museum_find(file, a.id) {
+        .Some(e) => .Ok(render_entry(e)),
+        .None => .Err(fail_msg("no museum entry with id '${a.id}'")),
+    }
+}
+
+fn tool_museum_digests(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { std.sys.Fs } {
+    let _a: EmptyArgs = decode_args<EmptyArgs>(call)?
+    let file: MuseumFile = museum_load(cfg.museum)?
+    .Ok(museum_digests(file))
+}
+
+/// Dispatch one `tools/call` to the right backend.
+pub fn run_tool(cfg: Config, call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    let name: str = call.name.clone()
+    let r: Result<str, Fail> = if name == "web_markdown" {
+        tool_web_markdown(cfg, call)
+    } else if name == "web_text" {
+        tool_web_text(cfg, call)
+    } else if name == "web_links" {
+        tool_web_links(cfg, call)
+    } else if name == "web_extract" {
+        tool_web_extract(cfg, call)
+    } else if name == "web_eval" {
+        tool_web_eval(cfg, call)
+    } else if name == "tadd_run" {
+        tool_tadd_run(cfg, call)
+    } else if name == "tadd_blocks" {
+        tool_tadd_blocks(cfg, call)
+    } else if name == "tadd_block" {
+        tool_tadd_block(cfg, call)
+    } else if name == "tadd_snap" {
+        tool_tadd_snap(cfg, call)
+    } else if name == "tadd_search" {
+        tool_tadd_search(cfg, call)
+    } else if name == "tadd_sessions" {
+        tool_tadd_sessions(cfg, call)
+    } else if name == "museum_search" {
+        tool_museum_search(cfg, call)
+    } else if name == "museum_entry" {
+        tool_museum_entry(cfg, call)
+    } else if name == "museum_digests" {
+        tool_museum_digests(cfg, call)
+    } else {
+        .Err(fail_msg("unknown tool '$name'"))
+    }
+    match r {
+        .Ok(text) => mcp.Tool.Result.text(text),
+        .Err(e) => mcp.Tool.Result.error(e.message),
+    }
+}
+
+test "derived schemas of the sidecar's tool args" {
+    let web: str = WebArgs.input_schema()
+    assert std.text.contains(web, "\"required\":[\"url\"]")
+    assert std.text.contains(web, "\"description\":\"Page URL (http or https)\"")
+    let ext: str = ExtractArgs.input_schema()
+    assert std.text.contains(ext, "\"spec\":{\"type\":\"object\",\"description\":\"Map of field name to CSS selector (JSON object)\"}")
+    assert std.text.contains(ext, "\"required\":[\"url\",\"spec\"]")
+    let tadd_run_schema: str = TaddRunArgs.input_schema()
+    assert std.text.contains(tadd_run_schema, "\"required\":[\"cmd\"]")
+}

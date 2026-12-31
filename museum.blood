@@ -1,0 +1,277 @@
+/// Museum backend: search over the Lost Tech Museum archive (`api/entries.json`, read-only).
+namespace agent_sidecar
+
+/// Default archive file: the museum repo's machine-readable export on this machine.
+pub const DEFAULT_MUSEUM: str = "/home/lain/.hermes/profiles/libraressa/workspace/lost-tech-museum/api/entries.json"
+
+@derive(std.Json)
+pub struct MuseumEntry {
+    pub digest: str,
+    pub digest_title: str,
+    pub id: str,
+    pub name: str,
+    pub reg: Option<str>,
+    pub dom: Option<str>,
+    pub eras: Option<Vec<str>>,
+    pub years: Option<str>,
+    pub gap: Option<u64>,
+    pub what: str,
+    pub why: str,
+    pub death: Option<str>,
+    pub now: Option<str>,
+    pub pitch: str,
+    pub url: str,
+}
+
+@derive(std.Json)
+pub struct MuseumFile {
+    pub generated: Option<str>,
+    pub count: Option<u64>,
+    pub entries: Vec<MuseumEntry>,
+}
+
+/// One search hit: the entry, which field matched first, a snippet around the match, and a score.
+pub struct Hit {
+    pub entry: MuseumEntry,
+    pub field: str,
+    pub snippet: str,
+    pub score: u64,
+}
+
+/// Read and decode the archive file.
+pub fn museum_load(path: str) -> Result<MuseumFile, Fail> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => { return .Err(fail_msg("cannot read the museum archive at $path")) }
+        std.Malformed { .. } => { return .Err(fail_msg("museum archive at $path is not UTF-8")) }
+    }
+    let parsed: Result<MuseumFile, Fail> = try {
+        .Ok(std.json.decode<MuseumFile>(text)?)
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg("museum archive at $path is not the expected JSON")),
+    }
+    parsed
+}
+
+fn opt_text(v: Option<str>) -> str {
+    match v {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+/// A window of `text` around the first occurrence of `needle` (already lowercased search).
+fn snippet_around(text: str, lower: str, needle: str, width: u64) -> str {
+    let idx: u64 = try {
+        std.text.find(lower, needle)?
+    } catch {
+        std.NotFound { .. } => 0u64,
+    }
+    let half: u64 = width / 2u64
+    let raw_start: u64 = if idx > half { idx - half } else { 0u64 }
+    let start: u64 = std.text.floor_char_boundary(text, raw_start)
+    let raw_end: u64 = if start + width < text.len() { start + width } else { text.len() }
+    let end: u64 = std.text.floor_char_boundary(text, raw_end)
+    let out = ""
+    if start > 0u64 {
+        out.push("…")
+    }
+    out.push(text[start..end].clone())
+    if end < text.len() {
+        out.push("…")
+    }
+    out
+}
+
+/// Search entries by case-insensitive substring. `digest` restricts to one digest slug.
+pub fn museum_search(file: MuseumFile, query: str, digest: Option<str>, limit: u64) -> Vec<Hit> {
+    let needle: str = std.text.lower(query.trim())
+    let hits = Vec.new<Hit>()
+    if needle.is_empty() {
+        return hits
+    }
+    for e in file.entries {
+        match digest {
+            .Some(d) => {
+                if e.digest != d {
+                    continue
+                }
+            }
+            .None => (),
+        }
+        let score: u64 = 0u64
+        let best_field: str = ""
+        let best_text: str = ""
+        let best_score: u64 = 0u64
+        // fields in priority order; each field's score is the weight of a match in it
+        let fields: Vec<(str, str, u64)> = [
+            ("name", e.name.clone(), 3u64),
+            ("what", e.what.clone(), 2u64),
+            ("why", e.why.clone(), 2u64),
+            ("pitch", e.pitch.clone(), 2u64),
+            ("death", opt_text(e.death.clone()), 1u64),
+            ("now", opt_text(e.now.clone()), 1u64),
+            ("years", opt_text(e.years.clone()), 1u64),
+            ("id", e.id.clone(), 1u64),
+        ].to_vec()
+        let fi: u64 = 0u64
+        while fi < fields.len() {
+            let fname: str = fields[fi].0.clone()
+            let ftext: str = fields[fi].1.clone()
+            let weight: u64 = fields[fi].2
+            let lower: str = std.text.lower(ftext.clone())
+            if !ftext.is_empty() && std.text.contains(lower, needle) {
+                score += weight
+                if best_field.is_empty() {
+                    best_field = fname.clone()
+                    best_text = ftext.clone()
+                    best_score = weight
+                }
+            }
+            fi += 1u64
+        }
+        if score > 0u64 {
+            let lower_best: str = std.text.lower(best_text)
+            hits.push(Hit {
+                entry: e.clone(),
+                field: best_field,
+                snippet: snippet_around(best_text, lower_best, needle, 220u64),
+                score: score,
+            })
+            let _ = best_score
+        }
+        if hits.len() >= limit {
+            break
+        }
+    }
+    hits
+}
+
+/// Find one entry by id (`tron`, `set`, `doc-generator`).
+pub fn museum_find(file: MuseumFile, id: str) -> Option<MuseumEntry> {
+    let want: str = id.trim()
+    for e in file.entries {
+        if e.id == want {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+/// Digests present in the archive with their entry counts.
+pub fn museum_digests(file: MuseumFile) -> str {
+    let order = Vec.new<str>()
+    let counts = Vec.new<u64>()
+    for e in file.entries {
+        let idx: u64 = 0u64
+        let found: bool = false
+        while idx < order.len() {
+            if order[idx] == e.digest {
+                found = true
+                break
+            }
+            idx += 1
+        }
+        if found {
+            counts[idx] += 1u64
+        } else {
+            order.push(e.digest.clone())
+            counts.push(1u64)
+        }
+    }
+    let out = ""
+    let i: u64 = 0u64
+    while i < order.len() {
+        out.push("${order[i]}\t${counts[i]}\n")
+        i += 1
+    }
+    out
+}
+
+/// Render one hit as a compact block.
+pub fn render_hit(h: Hit) -> str {
+    let e = h.entry
+    let out = ""
+    out.push("${e.id} — ${e.name} [${e.digest}] (score ${h.score}, match: ${h.field})\n")
+    out.push("  ${h.snippet}\n")
+    out.push("  ${e.url}\n")
+    out
+}
+
+/// Render one full entry.
+pub fn render_entry(e: MuseumEntry) -> str {
+    let out = ""
+    out.push("${e.name} (${e.id}) — ${e.digest_title}\n")
+    let years_s: str = opt_text(e.years.clone())
+    let dom_s: str = opt_text(e.dom.clone())
+    let reg_s: str = opt_text(e.reg.clone())
+    if !years_s.is_empty() || !dom_s.is_empty() || !reg_s.is_empty() {
+        out.push("years: ${years_s} | domain: ${dom_s} | region: ${reg_s}\n")
+    }
+    out.push("what: ${e.what}\n")
+    out.push("why: ${e.why}\n")
+    let death_s: str = opt_text(e.death.clone())
+    if !death_s.is_empty() {
+        out.push("death: ${death_s}\n")
+    }
+    let now_s: str = opt_text(e.now.clone())
+    if !now_s.is_empty() {
+        out.push("now: ${now_s}\n")
+    }
+    out.push("pitch: ${e.pitch}\n")
+    out.push("url: ${e.url}\n")
+    out
+}
+
+const SAMPLE: str = "{\"generated\":\"2026-11-19\",\"count\":3,\"entries\":[{\"digest\":\"lost-ideas-1980s-2000s\",\"digest_title\":\"Идеи\",\"id\":\"tron\",\"name\":\"TRON / BTRON\",\"reg\":\"jp\",\"dom\":\"os\",\"eras\":[\"80\",\"90\"],\"years\":\"1984 — н.в.\",\"gap\":4,\"what\":\"Открытая архитектура ОС реального времени\",\"why\":\"Компьютер везде\",\"death\":\"DOS-мир\",\"now\":\"ITRON жив\",\"pitch\":\"Вернуть сквозную архитектуру\",\"url\":\"https://e/tron\"},{\"digest\":\"rfc-graveyard\",\"digest_title\":\"RFC\",\"id\":\"set\",\"name\":\"SET\",\"reg\":null,\"dom\":null,\"eras\":null,\"years\":null,\"gap\":null,\"what\":\"Протокол платежей\",\"why\":\"Безопасные платежи\",\"death\":null,\"now\":null,\"pitch\":\"Вернуть\",\"url\":\"https://e/set\"}]}"
+
+test "museum archive decodes and searches case-insensitively" {
+    let file: MuseumFile = std.json.decode<MuseumFile>(SAMPLE)?
+    assert file.entries.len() == 2u64
+    let hits: Vec<Hit> = museum_search(file, "ТРОН", .None, 10u64)
+    assert hits.len() == 0u64
+    let hits2: Vec<Hit> = museum_search(file, "архитектур", .None, 10u64)
+    assert hits2.len() == 1u64
+    assert hits2[0].entry.id == "tron"
+    assert hits2[0].score == 4u64
+    assert std.text.contains(hits2[0].snippet, "архитектур")
+}
+
+test "museum_search filters by digest and limit" {
+    let file: MuseumFile = std.json.decode<MuseumFile>(SAMPLE)?
+    let all: Vec<Hit> = museum_search(file, "вернуть", .None, 10u64)
+    assert all.len() == 2u64
+    let rfc: Vec<Hit> = museum_search(file, "вернуть", .Some("rfc-graveyard".clone()), 10u64)
+    assert rfc.len() == 1u64
+    assert rfc[0].entry.id == "set"
+    let one: Vec<Hit> = museum_search(file, "вернуть", .None, 1u64)
+    assert one.len() == 1u64
+}
+
+test "museum_find returns one entry by id" {
+    let file: MuseumFile = std.json.decode<MuseumFile>(SAMPLE)?
+    let e: Option<MuseumEntry> = museum_find(file, "set")
+    match e {
+        .Some(v) => assert v.name == "SET",
+        .None => (),
+    }
+}
+
+test "museum_digests counts entries per digest" {
+    let file: MuseumFile = std.json.decode<MuseumFile>(SAMPLE)?
+    let text: str = museum_digests(file)
+    assert text == "lost-ideas-1980s-2000s\t1\nrfc-graveyard\t1\n"
+}
+
+test "render_entry includes the fields" {
+    let file: MuseumFile = std.json.decode<MuseumFile>(SAMPLE)?
+    match museum_find(file, "tron") {
+        .Some(e) => {
+            let t: str = render_entry(e)
+            assert std.text.contains(t, "TRON / BTRON")
+            assert std.text.contains(t, "pitch:")
+        }
+        .None => assert false
+    }
+}
