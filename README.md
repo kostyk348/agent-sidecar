@@ -19,6 +19,12 @@
 
 The page API is stateless (fetch → Markdown/HTML/links/JSON/screenshot/PDF). The CDP tools drive **live tabs**: `browser_open` creates a tab, sets the viewport, navigates and waits for load; `browser_fill`/`browser_click`/`browser_eval`/`browser_wait` act on that tab; `browser_screenshot` captures it as PNG. Tabs live in the browser server, so they survive across MCP calls; `tab` picks a tab by id or prefix (default: the most recent).
 
+## Demo
+
+<p align="center"><img src="docs/demo.svg" alt="agent-sidecar terminal demo" width="100%"></p>
+
+<p align="center"><img src="docs/flow.svg" alt="agent-sidecar pipeline" width="100%"></p>
+
 ## Rethinking MCP on Blood
 
 Two things the usual tool stack does by hand are done by the compiler here.
