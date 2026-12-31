@@ -1,14 +1,17 @@
 # agent-sidecar
 
-**One Blood binary, three backends for an AI agent — browser, terminal, museum — over MCP stdio, with tool schemas derived from Blood types.**
+**One Blood binary, three backends for an AI agent — browser (page API + live CDP tabs), terminal, museum — over MCP stdio, with tool schemas derived from Blood types.**
 
-`agent-sidecar` is a 2.3 MB native executable (Blood 0.0.28, zero Python, zero Node) that exposes three local services to any MCP client as 14 tools:
+`agent-sidecar` is a 2.4 MB native executable (Blood 0.0.28, zero Python, zero Node) that exposes three local services to any MCP client as 27 tools:
 
 | Backend | Transport | Tools |
 | --- | --- | --- |
-| **Browser** — [blood-browser](https://github.com/context-dot-dev/blood-browser) page API | HTTP `127.0.0.1:9223` | `web_markdown`, `web_text`, `web_links`, `web_extract`, `web_eval` |
+| **Browser page API** — [blood-browser](https://github.com/context-dot-dev/blood-browser) | HTTP `127.0.0.1:9223` | `web_markdown`, `web_text`, `web_html`, `web_links`, `web_extract`, `web_eval`, `web_metadata`, `web_tables`, `web_screenshot`, `web_pdf` |
+| **Browser live tabs** — blood-browser DevTools (CDP) | HTTP `/json/*` + WebSocket `127.0.0.1:9222` | `browser_tabs`, `browser_open`, `browser_eval`, `browser_click`, `browser_fill`, `browser_wait`, `browser_screenshot`, `browser_close` |
 | **Terminal** — [tadd](https://github.com/kostyk348/tadd) daemon | Unix socket JSON-RPC | `tadd_run`, `tadd_blocks`, `tadd_block`, `tadd_snap`, `tadd_search`, `tadd_sessions` |
 | **Museum** — Lost Tech Museum archive (`api/entries.json`) | read-only FS | `museum_search`, `museum_entry`, `museum_digests` |
+
+The page API is stateless (fetch → Markdown/HTML/links/JSON/screenshot/PDF). The CDP tools drive **live tabs**: `browser_open` creates a tab, sets the viewport, navigates and waits for load; `browser_fill`/`browser_click`/`browser_eval`/`browser_wait` act on that tab; `browser_screenshot` captures it as PNG. Tabs live in the browser server, so they survive across MCP calls; `tab` picks a tab by id or prefix (default: the most recent).
 
 ## Rethinking MCP on Blood
 
@@ -92,13 +95,19 @@ MCP probe (initialize → tools/list → tools/call), real responses:
 
 ```sh
 $ agent-sidecar mcp
-tools(14): web_markdown,web_text,web_links,web_extract,web_eval,tadd_run,tadd_blocks,tadd_block,tadd_snap,tadd_search,tadd_sessions,museum_search,museum_entry,museum_digests
+tools(27): web_markdown,web_text,web_links,web_extract,web_eval,tadd_run,tadd_blocks,tadd_block,tadd_snap,tadd_search,tadd_sessions,museum_search,museum_entry,museum_digests,web_html,web_metadata,web_tables,web_screenshot,web_pdf,browser_tabs,browser_open,browser_eval,browser_click,browser_fill,browser_wait,browser_screenshot,browser_close
 schema(web_extract.spec): {"type":"object","description":"Map of field name to CSS selector (JSON object)"}
 tadd_run: sidecar-tadd-ok | Linux | [exit 0]
 web_extract: {"about":"This domain is for use in documentation examples without needing permission. ..."}
 web_eval: "Example Domain"
 tadd_blocks: p0-b6	0	-	-	 | p0-b5	0	0	0ms	echo sidecar-tadd-ok
 museum_search: ipmulticast — IP multicast и MBone — групповая доставка [rfc-graveyard] (score 7...
+# live tab (CDP):
+browser_open data:text/html,<input id=q><button id=b>go</button><p id=t>init</p> -> tab 1C41EBD9... / url data:text/html,... / title
+browser_fill #q "mint tea" -> filled 8 chars
+browser_click #b -> clicked <button>
+browser_eval document.getElementById("t").textContent -> mint tea
+browser_screenshot tab.png -> saved tab.png (3120 bytes PNG)
 ```
 
 Register it with an MCP client:
@@ -112,11 +121,15 @@ claude mcp add agent-sidecar -- "$(command -v agent-sidecar)" mcp
 
 ```
 agent-sidecar (one process, stdio MCP)
-  ├─ browser.blood  PageRequest/ExtractRequest → std.json.encode → POST /v1/* (pkg/http, loopback)
+  ├─ browser.blood  PageRequest/ExtractRequest → std.json.encode → POST /v1/* (pkg/http, loopback);
+  │                 binary endpoints (screenshot, pdf) → raw bytes → PNG/PDF file
+  ├─ cdp.blood      /json/list|new|close over HTTP + Runtime.evaluate/Page.navigate/
+  │                 Page.captureScreenshot/Emulation.* over WebSocket (pkg/http WsConn, RFC 6455);
+  │                 screenshots: base64 → std.enc.base64_decode_vec → PNG file
   ├─ tadd.blood     typed params → JSON-RPC over Unix socket (std.os.unix_connect/recv/send_all)
   ├─ museum.blood   api/entries.json → @derive(std.Json) MuseumFile → substring search in Blood
   ├─ schema.blood   @derive(ToolSchema) deriver: struct fields → JSON Schema string literal
-  ├─ tools.blood    14 argument structs + handlers (typed decode, typed results)
+  ├─ tools.blood    27 argument structs + handlers (typed decode, typed results)
   ├─ mcp_server.blood  mcp.Catalog/Session/stdio.Runner loop
   └─ main.blood     mcp | doctor | museum | help
 ```
@@ -125,12 +138,14 @@ agent-sidecar (one process, stdio MCP)
 
 ## Limits and boundaries
 
-- Needs `blood-browser serve --port 9223` (browser tools) and a running `tadd` daemon whose pane shell emits OSC 133 markers (tadd tools); `doctor` says which one is missing.
+- Needs `blood-browser serve --port 9223` (page API tools), `blood-browser serve --cdp --port 9222` (live tab tools) and a running `tadd` daemon whose pane shell emits OSC 133 markers (tadd tools); `doctor` says which one is missing.
+- `browser_click`/`browser_fill` act through the DOM (`el.click()`, `value` + `input`/`change` events), not synthetic OS-level mouse/keyboard input; canvas-only hit areas and native pickers are out of scope.
+- Live tabs are not persisted by the sidecar: if the CDP server restarts, `browser_tabs` is empty and a new `browser_open` is needed.
 - Museum search reads a single local JSON file (`api/entries.json`); it does not fetch the site and does not write anything.
 - Browser access is plain `http://` loopback to blood-browser only (`allow_http: true, allow_private_ips: true` for this hop); `pkg/tls` is linked only because `http.Client.Live` needs a `tls.Tls` layer and is never used for a TLS request.
 - `tadd_run` requires a shell with OSC 133 integration; without it `tadd_run`/`tadd_blocks` fail with an explanatory message (use `tadd_snap`).
 - Schemas are derived from `str`/`bool`/numbers/`Option`/`Vec`; nested structs become `{"type":"object"}` (no deep schema), enums are not generated.
-- Blood is pre-alpha: built and tested against Blood 0.0.28; 18 unit tests + `scripts/smoke.sh`.
+- Blood is pre-alpha: built and tested against Blood 0.0.28; 24 unit tests + `scripts/smoke.sh` (doctor, museum CLI, 27 tools over MCP, live CDP flow fill → click → eval → wait → screenshot → close).
 
 ## Provenance
 

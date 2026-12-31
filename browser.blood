@@ -18,6 +18,7 @@ pub struct PageRequest {
     @std.Json(omit_empty: true) pub width: Option<u64>,
     @std.Json(omit_empty: true) pub height: Option<u64>,
     @std.Json(omit_empty: true) pub full_page: Option<bool>,
+    @std.Json(omit_empty: true) pub format: Option<str>,
 }
 
 /// Extract request: `spec` is one raw JSON object (`field -> CSS selector`), kept verbatim.
@@ -113,6 +114,51 @@ pub fn extract_call(server: str, req: ExtractRequest) -> Result<Reply, Fail> nee
     post(server, "extract", std.json.encode(r))
 }
 
+/// Request body for binary endpoints (screenshot, pdf): same fields, no `json: true`.
+pub fn req_body_binary(req: PageRequest) -> str {
+    let r = req
+    r.json = .None
+    std.json.encode(r)
+}
+
+/// `POST /v1/<endpoint>` without `json: true`: raw binary body (PNG screenshot, PDF) on success,
+/// or the JSON error envelope turned into a `Fail`.
+pub fn post_binary(server: str, endpoint: str, body: str) -> Result<Vec<u8>, Fail> needs { http.Client } {
+    let url = "${server}/v1/${endpoint}"
+    let request = http.ClientRequest.post(url)
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { total_ms: 120_000u64 })
+        .with_max_response_bytes(48 * 1024 * 1024)
+    let resp: http.ClientResponse = try {
+        http.Client.execute(request)?
+    } catch {
+        http.ClientError.Request { kind, .. } => {
+            return .Err(fail_msg("cannot reach blood-browser at $server: ${kind} (is `blood-browser serve --port 9223` running?)"))
+        }
+        http.ClientError.Response { .. } => { return .Err(fail_msg("blood-browser at $server refused the request")) }
+    }
+    let ctype: str = resp.header("content-type") ?? ""
+    if std.text.contains(ctype, "json") {
+        let text: str = resp.text() ?? ""
+        let parsed: Result<Reply, Fail> = try {
+            .Ok(parse_reply(text)?)
+        } catch {
+            std.json.Bad { .. } => .Err(fail_msg("blood-browser returned JSON instead of binary data")),
+        }
+        match parsed {
+            .Ok(r) => if !r.ok {
+                .Err(fail_msg("${r.error_code}: ${r.error_message}"))
+            } else {
+                .Err(fail_msg("blood-browser answered with JSON instead of binary data"))
+            },
+            .Err(e) => .Err(e),
+        }
+    } else {
+        let bytes: [u8] = resp.bytes()
+        .Ok(bytes.to_vec())
+    }
+}
+
 /// `GET /health`.
 pub fn health(server: str) -> Result<str, Fail> needs { http.Client } {
     let request = http.ClientRequest.get("${server}/health")
@@ -137,8 +183,25 @@ test "PageRequest encodes only set fields" {
         width: .None,
         height: .None,
         full_page: .None,
+        format: .None,
     }
     assert std.json.encode(r) == "{\"url\":\"https://example.com\",\"json\":true,\"selector\":\".main\",\"timeout_ms\":5000}"
+}
+
+test "req_body_binary drops json: true and keeps other fields" {
+    let r = PageRequest {
+        url: "https://example.com",
+        json: .Some(true),
+        wait_for: .None,
+        selector: .None,
+        timeout_ms: .None,
+        script: .None,
+        width: .Some(1280),
+        height: .Some(720),
+        full_page: .Some(true),
+        format: .None,
+    }
+    assert req_body_binary(r) == "{\"url\":\"https://example.com\",\"width\":1280,\"height\":720,\"full_page\":true}"
 }
 
 test "ExtractRequest keeps spec as a raw JSON object" {

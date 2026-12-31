@@ -4,6 +4,7 @@ namespace agent_sidecar
 /// Runtime configuration of the sidecar (resolved from the environment in `main`).
 pub struct Config {
     pub browser: str,
+    pub cdp: str,
     pub tadd_sock: str,
     pub museum: str,
 }
@@ -124,6 +125,114 @@ pub struct MuseumEntryArgs {
 
 // ---------------------------------------------------------------- helpers
 
+// ---------------------------------------------------------------- extra page API arguments
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct TablesArgs {
+    /// Page URL (http or https)
+    pub url: str,
+    /// Table format: json (default) or csv
+    pub format: Option<str>,
+    /// CSS selector to wait for after load
+    pub wait_for: Option<str>,
+    /// Limit extraction to this CSS selector
+    pub selector: Option<str>,
+    /// Render deadline in milliseconds
+    pub timeout_ms: Option<u64>,
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct SaveArgs {
+    /// Page URL (http or https)
+    pub url: str,
+    /// Output file path (PNG for web_screenshot, PDF for web_pdf)
+    pub path: str,
+    /// CSS selector to wait for after load
+    pub wait_for: Option<str>,
+    /// Limit capture to this CSS selector
+    pub selector: Option<str>,
+    /// Render deadline in milliseconds
+    pub timeout_ms: Option<u64>,
+    /// Viewport width in CSS pixels
+    pub width: Option<u64>,
+    /// Viewport height in CSS pixels
+    pub height: Option<u64>,
+    /// Capture the full scrollable page (screenshots only)
+    pub full_page: Option<bool>,
+}
+
+// ---------------------------------------------------------------- live browser (CDP) arguments
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct BrowserOpenArgs {
+    /// Page URL (http, https or data:)
+    pub url: str,
+    /// Viewport width in CSS pixels
+    pub width: Option<u64>,
+    /// Viewport height in CSS pixels
+    pub height: Option<u64>,
+    /// After load, wait until this CSS selector exists
+    pub wait_for: Option<str>,
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct BrowserEvalArgs {
+    /// JavaScript expression evaluated in the tab (may return a Promise)
+    pub script: str,
+    /// Tab id or prefix (default: the most recent tab)
+    pub tab: Option<str>,
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct BrowserClickArgs {
+    /// CSS selector of the element to click
+    pub selector: str,
+    /// Tab id or prefix (default: the most recent tab)
+    pub tab: Option<str>,
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct BrowserFillArgs {
+    /// CSS selector of the input or textarea
+    pub selector: str,
+    /// Text to put into the field
+    pub value: str,
+    /// Tab id or prefix (default: the most recent tab)
+    pub tab: Option<str>,
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct BrowserWaitArgs {
+    /// CSS selector to wait for
+    pub selector: Option<str>,
+    /// Milliseconds to wait (used when no selector is given)
+    pub ms: Option<u64>,
+    /// Wait deadline in milliseconds (default 10000)
+    pub timeout_ms: Option<u64>,
+    /// Tab id or prefix (default: the most recent tab)
+    pub tab: Option<str>,
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct BrowserScreenshotArgs {
+    /// Output PNG path
+    pub path: str,
+    /// Capture the full scrollable page
+    pub full_page: Option<bool>,
+    /// Viewport width in CSS pixels (applied before capture)
+    pub width: Option<u64>,
+    /// Viewport height in CSS pixels (applied before capture)
+    pub height: Option<u64>,
+    /// Tab id or prefix (default: the most recent tab)
+    pub tab: Option<str>,
+}
+
+@derive(std.Json, agent_sidecar.ToolSchema)
+pub struct BrowserCloseArgs {
+    /// Tab id or prefix to close
+    pub tab: str,
+}
+
 fn arg_or(v: Option<str>, fallback: str) -> str {
     match v {
         .Some(s) => s.clone(),
@@ -164,6 +273,7 @@ fn web_content(cfg: Config, endpoint: str, args: WebArgs) -> Result<str, Fail> n
         width: .None,
         height: .None,
         full_page: .None,
+        format: .None,
     }
     match page_call(cfg.browser, endpoint, req) {
         .Ok(r) => if !r.ok {
@@ -218,6 +328,7 @@ fn tool_web_links(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs {
                 width: .None,
                 height: .None,
                 full_page: .None,
+                format: .None,
             }
             web_data(cfg, "links", req)
         }
@@ -261,6 +372,7 @@ fn tool_web_eval(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { 
                 width: .None,
                 height: .None,
                 full_page: .None,
+                format: .None,
             }
             web_data(cfg, "evaluate", req)
         }
@@ -381,8 +493,271 @@ fn tool_museum_digests(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> ne
     .Ok(museum_digests(file))
 }
 
+// ---------------------------------------------------------------- extra page API handlers
+
+fn tool_web_html(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { http.Client } {
+    match decode_args<WebArgs>(call) {
+        .Ok(a) => web_content(cfg, "html", a),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_web_metadata(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { http.Client } {
+    match decode_args<WebArgs>(call) {
+        .Ok(a) => {
+            let req = PageRequest {
+                url: a.url.clone(),
+                json: .Some(true),
+                wait_for: a.wait_for.clone(),
+                selector: a.selector.clone(),
+                timeout_ms: a.timeout_ms.clone(),
+                script: .None,
+                width: .None,
+                height: .None,
+                full_page: .None,
+                format: .None,
+            }
+            web_data(cfg, "metadata", req)
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_web_tables(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { http.Client } {
+    match decode_args<TablesArgs>(call) {
+        .Ok(a) => {
+            let req = PageRequest {
+                url: a.url.clone(),
+                json: .Some(true),
+                wait_for: a.wait_for.clone(),
+                selector: a.selector.clone(),
+                timeout_ms: a.timeout_ms.clone(),
+                script: .None,
+                width: .None,
+                height: .None,
+                full_page: .None,
+                format: a.format.clone(),
+            }
+            match page_call(cfg.browser, "tables", req) {
+                .Ok(r) => if !r.ok {
+                    .Err(fail_msg("${r.error_code}: ${r.error_message}"))
+                } else {
+                    match r.content {
+                        .Some(c) => if !c.is_empty() { .Ok(c) } else { .Ok(r.data) },
+                        .None => .Ok(r.data),
+                    }
+                },
+                .Err(e) => .Err(e),
+            }
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+fn save_binary(cfg: Config, endpoint: str, body: str, path: str, kind: str) -> Result<str, Fail> needs { http.Client, std.sys.Fs } {
+    match post_binary(cfg.browser, endpoint, body) {
+        .Ok(bytes) => {
+            let n: u64 = bytes.len()
+            let wr: Result<(), Fail> = try {
+                std.sys.Fs.write_atomic(path.clone(), bytes.view_of())?
+                .Ok(())
+            } catch {
+                std.sys.IoError { .. } => .Err(fail_msg("cannot write $path")),
+            }
+            match wr {
+                .Ok(_) => .Ok("saved $path (${n} bytes ${kind})"),
+                .Err(e) => .Err(e),
+            }
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_web_screenshot(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { http.Client, std.sys.Fs } {
+    match decode_args<SaveArgs>(call) {
+        .Ok(a) => {
+            let req = PageRequest {
+                url: a.url.clone(),
+                json: .None,
+                wait_for: a.wait_for.clone(),
+                selector: a.selector.clone(),
+                timeout_ms: a.timeout_ms.clone(),
+                script: .None,
+                width: a.width.clone(),
+                height: a.height.clone(),
+                full_page: a.full_page.clone(),
+                format: .None,
+            }
+            save_binary(cfg, "screenshot", req_body_binary(req), a.path.clone(), "PNG")
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_web_pdf(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { http.Client, std.sys.Fs } {
+    match decode_args<SaveArgs>(call) {
+        .Ok(a) => {
+            let req = PageRequest {
+                url: a.url.clone(),
+                json: .None,
+                wait_for: a.wait_for.clone(),
+                selector: a.selector.clone(),
+                timeout_ms: a.timeout_ms.clone(),
+                script: .None,
+                width: a.width.clone(),
+                height: a.height.clone(),
+                full_page: .None,
+                format: .None,
+            }
+            save_binary(cfg, "pdf", req_body_binary(req), a.path.clone(), "PDF")
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+// ---------------------------------------------------------------- live browser (CDP) handlers
+
+fn tab_of(cfg: Config, want: Option<str>) -> Result<CdpTab, Fail> needs { http.Client } {
+    match cdp_tabs(cfg.cdp) {
+        .Ok(tabs) => pick_tab(tabs, want),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_browser_tabs(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { http.Client } {
+    let _a: EmptyArgs = decode_args<EmptyArgs>(call)?
+    match cdp_tabs(cfg.cdp) {
+        .Ok(tabs) => {
+            if tabs.len() == 0u64 {
+                return .Ok("no open tabs\n")
+            }
+            let out = ""
+            for t in tabs {
+                out.push("${t.id}\t${t.kind}\t${t.title}\t${t.url}\n")
+            }
+            .Ok(out)
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_browser_open(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail>
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let a: BrowserOpenArgs = decode_args<BrowserOpenArgs>(call)?
+    let tab: CdpTab = match cdp_new_tab(cfg.cdp, "about:blank".clone()) {
+        .Ok(t) => t,
+        .Err(e) => { return .Err(e) }
+    }
+    match a.width {
+        .Some(w) => {
+            let h: u64 = match a.height { .Some(v) => v, .None => 720u64 }
+            match cdp_set_viewport(tab.ws_url.clone(), w, h, 10_000u64) {
+                .Ok(_) => (),
+                .Err(e) => { return .Err(e) }
+            }
+        }
+        .None => match a.height {
+            .Some(h) => {
+                match cdp_set_viewport(tab.ws_url.clone(), 1280u64, h, 10_000u64) {
+                    .Ok(_) => (),
+                    .Err(e) => { return .Err(e) }
+                }
+            }
+            .None => (),
+        },
+    }
+    match cdp_navigate(tab.ws_url.clone(), a.url.clone(), 30_000u64) {
+        .Ok(_) => (),
+        .Err(e) => { return .Err(e) }
+    }
+    match a.wait_for {
+        .Some(sel) => {
+            match cdp_wait(tab.ws_url.clone(), .Some(sel.clone()), .None, 10_000u64) {
+                .Ok(_) => (),
+                .Err(e) => { return .Err(e) }
+            }
+        }
+        .None => (),
+    }
+    let title: str = match cdp_eval(tab.ws_url.clone(), "document.title", 5_000u64) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    let href: str = match cdp_eval(tab.ws_url.clone(), "location.href", 5_000u64) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    .Ok("tab ${tab.id}\nurl ${href}\ntitle ${title}")
+}
+
+fn tool_browser_eval(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail>
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let a: BrowserEvalArgs = decode_args<BrowserEvalArgs>(call)?
+    match tab_of(cfg, a.tab.clone()) {
+        .Ok(tab) => cdp_eval(tab.ws_url, a.script.clone(), 30_000u64),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_browser_click(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail>
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let a: BrowserClickArgs = decode_args<BrowserClickArgs>(call)?
+    match tab_of(cfg, a.tab.clone()) {
+        .Ok(tab) => cdp_click(tab.ws_url, a.selector.clone(), 15_000u64),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_browser_fill(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail>
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let a: BrowserFillArgs = decode_args<BrowserFillArgs>(call)?
+    match tab_of(cfg, a.tab.clone()) {
+        .Ok(tab) => cdp_fill(tab.ws_url, a.selector.clone(), a.value.clone(), 15_000u64),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_browser_wait(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail>
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let a: BrowserWaitArgs = decode_args<BrowserWaitArgs>(call)?
+    match tab_of(cfg, a.tab.clone()) {
+        .Ok(tab) => cdp_wait(tab.ws_url, a.selector.clone(), a.ms.clone(), arg_num(a.timeout_ms, 10_000u64)),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_browser_screenshot(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail>
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.sys.Fs } {
+    let a: BrowserScreenshotArgs = decode_args<BrowserScreenshotArgs>(call)?
+    match tab_of(cfg, a.tab.clone()) {
+        .Ok(tab) => {
+            match a.width {
+                .Some(w) => {
+                    let h: u64 = match a.height { .Some(v) => v, .None => 720u64 }
+                    match cdp_set_viewport(tab.ws_url.clone(), w, h, 10_000u64) {
+                        .Ok(_) => (),
+                        .Err(e) => { return .Err(e) }
+                    }
+                }
+                .None => (),
+            }
+            cdp_screenshot(tab.ws_url, a.path.clone(), arg_flag(a.full_page, false), 30_000u64)
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+fn tool_browser_close(cfg: Config, call: mcp.Tool.Call) -> Result<str, Fail> needs { http.Client } {
+    let a: BrowserCloseArgs = decode_args<BrowserCloseArgs>(call)?
+    match cdp_close_tab(cfg.cdp, a.tab.clone()) {
+        .Ok(_) => .Ok("closed tab ${a.tab}"),
+        .Err(e) => .Err(e),
+    }
+}
+
 /// Dispatch one `tools/call` to the right backend.
-pub fn run_tool(cfg: Config, call: mcp.Tool.Call) -> mcp.Tool.Result needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+pub fn run_tool(cfg: Config, call: mcp.Tool.Call) -> mcp.Tool.Result
+    needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let name: str = call.name.clone()
     let r: Result<str, Fail> = if name == "web_markdown" {
         tool_web_markdown(cfg, call)
@@ -412,6 +787,32 @@ pub fn run_tool(cfg: Config, call: mcp.Tool.Call) -> mcp.Tool.Result needs { htt
         tool_museum_entry(cfg, call)
     } else if name == "museum_digests" {
         tool_museum_digests(cfg, call)
+    } else if name == "web_html" {
+        tool_web_html(cfg, call)
+    } else if name == "web_metadata" {
+        tool_web_metadata(cfg, call)
+    } else if name == "web_tables" {
+        tool_web_tables(cfg, call)
+    } else if name == "web_screenshot" {
+        tool_web_screenshot(cfg, call)
+    } else if name == "web_pdf" {
+        tool_web_pdf(cfg, call)
+    } else if name == "browser_tabs" {
+        tool_browser_tabs(cfg, call)
+    } else if name == "browser_open" {
+        tool_browser_open(cfg, call)
+    } else if name == "browser_eval" {
+        tool_browser_eval(cfg, call)
+    } else if name == "browser_click" {
+        tool_browser_click(cfg, call)
+    } else if name == "browser_fill" {
+        tool_browser_fill(cfg, call)
+    } else if name == "browser_wait" {
+        tool_browser_wait(cfg, call)
+    } else if name == "browser_screenshot" {
+        tool_browser_screenshot(cfg, call)
+    } else if name == "browser_close" {
+        tool_browser_close(cfg, call)
     } else {
         .Err(fail_msg("unknown tool '$name'"))
     }
@@ -430,4 +831,15 @@ test "derived schemas of the sidecar's tool args" {
     assert std.text.contains(ext, "\"required\":[\"url\",\"spec\"]")
     let tadd_run_schema: str = TaddRunArgs.input_schema()
     assert std.text.contains(tadd_run_schema, "\"required\":[\"cmd\"]")
+    let open_schema: str = BrowserOpenArgs.input_schema()
+    assert std.text.contains(open_schema, "\"required\":[\"url\"]")
+    assert std.text.contains(open_schema, "\"description\":\"Viewport width in CSS pixels\"")
+    let shot_schema: str = BrowserScreenshotArgs.input_schema()
+    assert std.text.contains(shot_schema, "\"required\":[\"path\"]")
+    let fill_schema: str = BrowserFillArgs.input_schema()
+    assert std.text.contains(fill_schema, "\"required\":[\"selector\",\"value\"]")
+    let tables_schema: str = TablesArgs.input_schema()
+    assert std.text.contains(tables_schema, "\"required\":[\"url\"]")
+    let close_schema: str = BrowserCloseArgs.input_schema()
+    assert std.text.contains(close_schema, "\"required\":[\"tab\"]")
 }

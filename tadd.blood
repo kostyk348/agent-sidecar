@@ -80,19 +80,6 @@ pub fn tadd_close(move conn: Conn) needs { std.os.Libc } {
     std.os.close_quiet(move fd)
 }
 
-fn response_id_is(line: str, id: u64) -> bool {
-    try {
-        let c = std.json.Cursor.new(line)
-        let got: Option<u64> = c.opt_u64("id")?
-        match got {
-            .Some(v) => v == id,
-            .None => false,
-        }
-    } catch {
-        std.json.Bad { .. } => false,
-    }
-}
-
 fn take_lines(acc: std.bytes.Bytes) -> (Vec<str>, std.bytes.Bytes) {
     let lines = Vec.new<str>()
     let rest = std.bytes.Bytes.new()

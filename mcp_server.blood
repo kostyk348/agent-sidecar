@@ -73,11 +73,77 @@ fn tool_list() -> Vec<mcp.Tool> fails { mcp.Error } {
         "Museum archive (needs: fs, read-only): digests present in the archive with entry counts.",
         mcp.Schema.parse(EmptyArgs.input_schema())?,
     ))
+    tools.push(mcp.Tool.new(
+        "web_html",
+        "Browser (blood-browser page API, needs: net): fetch a page and return its rendered HTML.",
+        mcp.Schema.parse(WebArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "web_metadata",
+        "Browser (blood-browser page API, needs: net): fetch a page and return document metadata as JSON (title, description, canonical, language, open_graph, twitter, icons, feeds, alternates).",
+        mcp.Schema.parse(WebArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "web_tables",
+        "Browser (blood-browser page API, needs: net): fetch a page and extract its tables as JSON (default) or CSV.",
+        mcp.Schema.parse(TablesArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "web_screenshot",
+        "Browser (blood-browser page API, needs: net, fs): render a page and save a PNG screenshot to path.",
+        mcp.Schema.parse(SaveArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "web_pdf",
+        "Browser (blood-browser page API, needs: net, fs): render a page and save a PDF to path.",
+        mcp.Schema.parse(SaveArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "browser_tabs",
+        "Browser (CDP, needs: net): list open tabs (id, type, title, url).",
+        mcp.Schema.parse(EmptyArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "browser_open",
+        "Browser (CDP, needs: net): open a new tab, set the viewport, navigate and wait for the page to load.",
+        mcp.Schema.parse(BrowserOpenArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "browser_eval",
+        "Browser (CDP, needs: net): evaluate a JavaScript expression in a live tab and return its value.",
+        mcp.Schema.parse(BrowserEvalArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "browser_click",
+        "Browser (CDP, needs: net): click the first element matching a CSS selector in a live tab.",
+        mcp.Schema.parse(BrowserClickArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "browser_fill",
+        "Browser (CDP, needs: net): fill an input/textarea matching a CSS selector in a live tab.",
+        mcp.Schema.parse(BrowserFillArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "browser_wait",
+        "Browser (CDP, needs: net): wait for a CSS selector to appear or for N milliseconds to pass in a live tab.",
+        mcp.Schema.parse(BrowserWaitArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "browser_screenshot",
+        "Browser (CDP, needs: net, fs): capture a live tab as a PNG file.",
+        mcp.Schema.parse(BrowserScreenshotArgs.input_schema())?,
+    ))
+    tools.push(mcp.Tool.new(
+        "browser_close",
+        "Browser (CDP, needs: net): close a tab by id or prefix.",
+        mcp.Schema.parse(BrowserCloseArgs.input_schema())?,
+    ))
     tools
 }
 
 /// Run the stdio MCP loop until stdin closes; returns the process exit code.
-pub fn serve_mcp(cfg: Config) -> u8 needs { std.sys.Stdio, http.Client, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+pub fn serve_mcp(cfg: Config) -> u8
+    needs { std.sys.Stdio, http.Client, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     try {
         let catalog: mcp.Catalog = mcp.Catalog.new(tools: tool_list()?)?
         let session: mcp.Session = mcp.Session.new(mcp.Session.Config.new("agent-sidecar", VERSION.clone()), move catalog)?

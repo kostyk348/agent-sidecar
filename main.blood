@@ -2,24 +2,28 @@
 /// exposed over MCP stdio with tool schemas derived from Blood types.
 namespace agent_sidecar
 
-const VERSION: str = "0.1.0"
+const VERSION: str = "0.2.0"
 
 const USAGE: str = """
 agent-sidecar — one Blood binary, three backends for an AI agent, over MCP stdio
 
 Usage:
-  agent-sidecar mcp                                         run the MCP server on stdio (14 tools)
+  agent-sidecar mcp                                         run the MCP server on stdio (27 tools)
   agent-sidecar doctor                                      check the three backends
   agent-sidecar museum QUERY [--digest D] [--limit N]       search the museum archive
   agent-sidecar help | --version
 
-Tools:
-  browser (blood-browser HTTP API)  web_markdown, web_text, web_links, web_extract, web_eval
+Tools (27):
+  browser page API (HTTP :9223)     web_markdown, web_text, web_links, web_extract, web_eval,
+                                    web_html, web_metadata, web_tables, web_screenshot, web_pdf
+  browser live tabs (CDP :9222)     browser_tabs, browser_open, browser_eval, browser_click,
+                                    browser_fill, browser_wait, browser_screenshot, browser_close
   terminal (tadd daemon, UDS)       tadd_run, tadd_blocks, tadd_block, tadd_snap, tadd_search, tadd_sessions
   museum archive (read-only FS)     museum_search, museum_entry, museum_digests
 
 Environment:
   SIDECAR_BROWSER    blood-browser page API (default http://127.0.0.1:9223)
+  SIDECAR_CDP        blood-browser DevTools endpoint (default http://127.0.0.1:9222)
   SIDECAR_TADD_SOCK  tadd daemon socket (default $$TADD_SOCK or the standard tadd paths)
   SIDECAR_MUSEUM     museum archive api/entries.json (default the local lost-tech-museum checkout)
 """
@@ -29,6 +33,10 @@ fn resolve_config() -> Config needs { std.sys.Env, std.os.Libc } {
         .Some(v) => if v.is_empty() { DEFAULT_BROWSER } else { v.trim() },
         .None => DEFAULT_BROWSER,
     }
+    let cdp: str = match std.sys.Env.var("SIDECAR_CDP") {
+        .Some(v) => if v.is_empty() { DEFAULT_CDP } else { v.trim() },
+        .None => DEFAULT_CDP,
+    }
     let sock: str = match std.sys.Env.var("SIDECAR_TADD_SOCK") {
         .Some(v) => if v.is_empty() { tadd_default_sock() } else { v.trim() },
         .None => tadd_default_sock(),
@@ -37,7 +45,7 @@ fn resolve_config() -> Config needs { std.sys.Env, std.os.Libc } {
         .Some(v) => if v.is_empty() { DEFAULT_MUSEUM } else { v.trim() },
         .None => DEFAULT_MUSEUM,
     }
-    Config { browser: browser, tadd_sock: sock, museum: museum }
+    Config { browser: browser, cdp: cdp, tadd_sock: sock, museum: museum }
 }
 
 /// Check all three backends; each line starts with `OK` or `FAIL`.
@@ -46,6 +54,18 @@ fn doctor(cfg: Config) -> Result<str, Fail> needs { http.Client, std.os.Libc, st
     match health(cfg.browser) {
         .Ok(body) => out.push("browser :9223   -> OK ${body.trim()}\n"),
         .Err(e) => out.push("browser :9223   -> FAIL ${e.message}\n"),
+    }
+    match cdp_version(cfg.cdp) {
+        .Ok(body) => {
+            let ua: str = try {
+                let c = std.json.Cursor.new(body)
+                c.opt_str("User-Agent")? ?? ""
+            } catch {
+                std.json.Bad { .. } => "",
+            }
+            out.push("CDP :9222        -> OK ${ua.trim()}\n")
+        }
+        .Err(e) => out.push("CDP :9222        -> FAIL ${e.message}\n"),
     }
     match tadd_connect(cfg.tadd_sock) {
         .Ok(conn) => {

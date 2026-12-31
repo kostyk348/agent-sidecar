@@ -1,0 +1,524 @@
+/// CDP backend: live browser tabs over the DevTools protocol of `blood-browser serve --cdp --port 9222`.
+/// `/json/*` is plain HTTP; each command is one WebSocket call (`pkg/http` WsConn, RFC 6455) — stateless,
+/// so tabs live in the browser server and survive across MCP tool calls.
+namespace agent_sidecar
+
+/// Where blood-browser's DevTools endpoint listens by default (`blood-browser serve --cdp --port 9222`).
+pub const DEFAULT_CDP: str = "http://127.0.0.1:9222"
+
+/// One DevTools target from `GET /json/list` or `PUT /json/new`.
+@derive(std.Json)
+pub struct CdpTab {
+    pub id: str = "",
+    pub title: str = "",
+    pub url: str = "",
+    @std.Json(rename: "webSocketDebuggerUrl") pub ws_url: str = "",
+    @std.Json(rename: "type") pub kind: str = "",
+}
+
+@derive(std.Json)
+struct CdpRequest {
+    pub id: u64,
+    pub method: str,
+    @std.Json(raw: true) pub params: str,
+}
+
+@derive(std.Json)
+struct NavigateParams {
+    pub url: str,
+}
+
+@derive(std.Json)
+struct EvalParams {
+    pub expression: str,
+    @std.Json(rename: "returnByValue") pub return_by_value: bool,
+    @std.Json(rename: "awaitPromise") pub await_promise: bool,
+}
+
+@derive(std.Json)
+struct ScreenshotParams {
+    pub format: str,
+    @std.Json(rename: "captureBeyondViewport", omit_empty: true) pub capture_beyond_viewport: Option<bool>,
+}
+
+@derive(std.Json)
+struct ViewportParams {
+    pub width: u64,
+    pub height: u64,
+    @std.Json(rename: "deviceScaleFactor") pub device_scale_factor: u64,
+    pub mobile: bool,
+}
+
+/// Services a CDP WebSocket call needs (all provided by `std.sys.Host`, `http.DnsLookup`, `tls.Unaudited`).
+fn response_id_is(line: str, id: u64) -> bool {
+    try {
+        let c = std.json.Cursor.new(line)
+        let got: Option<u64> = c.opt_u64("id")?
+        match got {
+            .Some(v) => v == id,
+            .None => false,
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// The `error.message` of a CDP response, or the empty string.
+fn response_error(resp: str) -> str {
+    try {
+        let c = std.json.Cursor.new(resp)
+        let e: Option<std.json.Cursor> = c.opt_field("error")?
+        match e {
+            .Some(ec) => ec.opt_str("message")? ?? "",
+            .None => "",
+        }
+    } catch {
+        std.json.Bad { .. } => "",
+    }
+}
+
+/// `GET`/`PUT` on the CDP HTTP endpoints (`/json/list`, `/json/new`, `/json/close/ID`, `/json/version`).
+pub fn cdp_http(base: str, method: str, path: str, timeout_ms: u64) -> Result<str, Fail> needs { http.Client } {
+    let url = "${base}${path}"
+    let bare = if method == "PUT" {
+        http.ClientRequest.put(url)
+    } else {
+        http.ClientRequest.get(url)
+    }
+    let request = bare.with_timeout(http.ClientTimeout { total_ms: timeout_ms })
+    let resp: http.ClientResponse = try {
+        http.Client.execute(request)?
+    } catch {
+        http.ClientError.Request { kind, .. } => {
+            return .Err(fail_msg("cannot reach blood-browser CDP at $base: ${kind} (is `blood-browser serve --cdp --port 9222` running?)"))
+        }
+        http.ClientError.Response { .. } => { return .Err(fail_msg("blood-browser CDP at $base refused the request")) }
+    }
+    .Ok(resp.text() ?? "")
+}
+
+/// `GET /json/version` — the DevTools handshake text (contains the User-Agent of the browser).
+pub fn cdp_version(base: str) -> Result<str, Fail> needs { http.Client } {
+    cdp_http(base, "GET", "/json/version", 5_000u64)
+}
+
+/// `GET /json/list` decoded into typed tabs.
+pub fn cdp_tabs(base: str) -> Result<Vec<CdpTab>, Fail> needs { http.Client } {
+    match cdp_http(base, "GET", "/json/list", 10_000u64) {
+        .Ok(text) => {
+            let parsed: Result<Vec<CdpTab>, Fail> = try {
+                .Ok(std.json.decode<Vec<CdpTab>>(text)?)
+            } catch {
+                std.json.Bad { .. } => .Err(fail_msg("CDP /json/list returned invalid JSON")),
+            }
+            parsed
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+/// `PUT /json/new?url=<encoded>` — open a new tab (starts loading `url`).
+pub fn cdp_new_tab(base: str, url: str) -> Result<CdpTab, Fail> needs { http.Client } {
+    let q = ""
+    std.enc.push_percent(mut q, url, .Query)
+    match cdp_http(base, "PUT", "/json/new?url=${q}", 15_000u64) {
+        .Ok(text) => {
+            let parsed: Result<CdpTab, Fail> = try {
+                .Ok(std.json.decode<CdpTab>(text)?)
+            } catch {
+                std.json.Bad { .. } => .Err(fail_msg("CDP /json/new returned invalid JSON")),
+            }
+            parsed
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+/// `GET /json/close/<id>` — close a tab.
+pub fn cdp_close_tab(base: str, id: str) -> Result<str, Fail> needs { http.Client } {
+    cdp_http(base, "GET", "/json/close/${id}", 10_000u64)
+}
+
+/// Choose the tab to act on: a matching id/prefix, else the most recently listed page.
+pub fn pick_tab(tabs: Vec<CdpTab>, want: Option<str>) -> Result<CdpTab, Fail> {
+    let pages = Vec.new<CdpTab>()
+    for t in tabs {
+        if t.kind.is_empty() || t.kind == "page" {
+            pages.push(t.clone())
+        }
+    }
+    if pages.len() == 0u64 {
+        return .Err(fail_msg("no open browser tabs: call browser_open first"))
+    }
+    match want {
+        .Some(id) => {
+            for t in pages {
+                if t.id == id || std.text.starts_with(t.id, id.clone()) {
+                    return .Ok(t.clone())
+                }
+            }
+            .Err(fail_msg("no tab with id '$id' (use browser_tabs)"))
+        }
+        .None => .Ok(pages[pages.len() - 1u64].clone()),
+    }
+}
+
+/// One CDP command over a fresh WebSocket: send `method` with raw JSON `params`, return the raw response.
+pub fn cdp_call(ws_url: str, method: str, params: str, timeout_ms: u64) -> Result<str, Fail>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let cfg: http.WsDialConfig = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5_000u64 }
+    let conn: http.WsConn = try {
+        http.WsConn.connect(ws_url, [], .None, cfg)?
+    } catch {
+        http.WsConnError.Protocol { .. } => { return .Err(fail_msg("cannot open CDP WebSocket: protocol error")) }
+        http.WsConnError.Transport { .. } => { return .Err(fail_msg("cannot open CDP WebSocket at $ws_url (is `blood-browser serve --cdp --port 9222` running?)")) }
+    }
+    let req = CdpRequest { id: 1u64, method: method.clone(), params: params.clone() }
+    let payload: str = std.json.encode(req)
+    let dl: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let res: Result<str, Fail> = try {
+        conn.send_text(payload, dl)?
+        let found: str = ""
+        let i: u64 = 0u64
+        while i < 10_000u64 {
+            let ev_opt: Option<http.WsEvent> = conn.next_event(dl)?
+            match ev_opt {
+                .Some(ev) => {
+                    match ev {
+                        .Message(m) => {
+                            match m {
+                                .Text(t) => {
+                                    if response_id_is(t, 1u64) {
+                                        found = t.clone()
+                                        break
+                                    }
+                                }
+                                .Binary(_) => (),
+                            }
+                        }
+                        .Closed(_) => { break }
+                        _ => (),
+                    }
+                }
+                .None => { break }
+            }
+            i += 1u64
+        }
+        .Ok(found)
+    } catch {
+        http.WsConnError.Protocol { .. } => .Err(fail_msg("CDP WebSocket protocol error")),
+        http.WsConnError.Transport { .. } => .Err(fail_msg("CDP WebSocket transport error")),
+    }
+    conn.close(http.WsClose.normal(), 2_000u64)
+    match res {
+        .Ok(t) => if t.is_empty() {
+            .Err(fail_msg("CDP closed the connection before answering $method (timeout ${timeout_ms} ms)"))
+        } else {
+            .Ok(t)
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+/// `Runtime.evaluate` on a live tab: the value as text (strings verbatim, objects/arrays as JSON).
+pub fn cdp_eval(ws_url: str, expr: str, timeout_ms: u64) -> Result<str, Fail>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let params = std.json.encode(EvalParams { expression: expr.clone(), return_by_value: true, await_promise: true })
+    match cdp_call(ws_url, "Runtime.evaluate", params, timeout_ms) {
+        .Ok(resp) => eval_result_text(resp),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Extract the value from a `Runtime.evaluate` response (handles protocol errors and JS exceptions).
+pub fn eval_result_text(resp: str) -> Result<str, Fail> {
+    let perr: str = response_error(resp)
+    if !perr.is_empty() {
+        return .Err(fail_msg("CDP error: ${perr}"))
+    }
+    let parsed: Result<str, Fail> = try {
+        let c = std.json.Cursor.new(resp)
+        let result: std.json.Cursor = c.field("result")?
+        let exc_opt: Option<std.json.Cursor> = result.opt_field("exceptionDetails")?
+        if exc_opt is .Some(exc) {
+            let text: str = exc.opt_str("text")? ?? "exception"
+            let exc_obj: Option<std.json.Cursor> = exc.opt_field("exception")?
+            let desc: str = match exc_obj {
+                .Some(eo) => eo.opt_str("description")? ?? "",
+                .None => "",
+            }
+            if !desc.is_empty() {
+                return .Err(fail_msg("JavaScript exception: ${desc}"))
+            }
+            return .Err(fail_msg("JavaScript exception: ${text}"))
+        }
+        let inner: std.json.Cursor = result.field("result")?
+        let kind: str = inner.opt_str("type")? ?? ""
+        if kind == "undefined" {
+            return .Ok("undefined")
+        }
+        let val_opt: Option<std.json.Cursor> = inner.opt_field("value")?
+        match val_opt {
+            .Some(v) => {
+                if kind == "string" {
+                    .Ok(v.as_str()?)
+                } else {
+                    let raw: [u8] = v.raw()?
+                    .Ok(std.text.from_utf8_slice(raw) ?? "")
+                }
+            }
+            .None => .Ok(inner.opt_str("description")? ?? kind),
+        }
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg("CDP returned invalid JSON")),
+    }
+    parsed
+}
+
+/// `Page.navigate` then poll until the document is loaded and no longer `about:blank`.
+pub fn cdp_navigate(ws_url: str, url: str, timeout_ms: u64) -> Result<str, Fail>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let params = std.json.encode(NavigateParams { url: url.clone() })
+    match cdp_call(ws_url, "Page.navigate", params, timeout_ms) {
+        .Ok(resp) => {
+            let perr: str = response_error(resp)
+            if !perr.is_empty() {
+                return .Err(fail_msg("Page.navigate failed: ${perr}"))
+            }
+            if url == "about:blank" {
+                return .Ok("loaded about:blank")
+            }
+            let start: u64 = std.perf.now_ns()
+            loop {
+                match cdp_eval(ws_url, "document.readyState === 'complete' && location.href !== 'about:blank'", 5_000u64) {
+                    .Ok(v) => if v == "true" {
+                        return .Ok("loaded")
+                    },
+                    .Err(_) => (),
+                }
+                let now: u64 = std.perf.now_ns()
+                if (now - start) / 1_000_000 >= timeout_ms {
+                    return .Err(fail_msg("timed out after ${timeout_ms} ms waiting for $url to load"))
+                }
+                std.time.sleep(std.time.millis(50))
+            }
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+/// `Emulation.setDeviceMetricsOverride`.
+pub fn cdp_set_viewport(ws_url: str, width: u64, height: u64, timeout_ms: u64) -> Result<str, Fail>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let params = std.json.encode(ViewportParams { width: width, height: height, device_scale_factor: 1u64, mobile: false })
+    match cdp_call(ws_url, "Emulation.setDeviceMetricsOverride", params, timeout_ms) {
+        .Ok(resp) => {
+            let perr: str = response_error(resp)
+            if !perr.is_empty() {
+                return .Err(fail_msg("Emulation.setDeviceMetricsOverride failed: ${perr}"))
+            }
+            .Ok("viewport ${width}x${height}")
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Click the first element matching `selector` (scrolls it into view, dispatches a DOM click).
+pub fn cdp_click(ws_url: str, selector: str, timeout_ms: u64) -> Result<str, Fail>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let sel: str = std.json.encode(selector.clone())
+    let expr = "(() => { const el = document.querySelector(${sel}); if (!el) return 'NOTFOUND'; el.scrollIntoView({block: 'center'}); el.click(); return 'clicked <' + String(el.tagName).toLowerCase() + '>'; })()"
+    match cdp_eval(ws_url, expr, timeout_ms) {
+        .Ok(v) => if v == "NOTFOUND" {
+            .Err(fail_msg("no element matches selector $selector"))
+        } else {
+            .Ok(v)
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Fill an input/textarea matching `selector`: focus, set value, dispatch `input` and `change`.
+pub fn cdp_fill(ws_url: str, selector: str, value: str, timeout_ms: u64) -> Result<str, Fail>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let sel: str = std.json.encode(selector.clone())
+    let val: str = std.json.encode(value.clone())
+    let expr = "(() => { const el = document.querySelector(${sel}); if (!el) return 'NOTFOUND'; el.focus(); el.value = ${val}; el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); return 'filled ' + String(el.value).length + ' chars'; })()"
+    match cdp_eval(ws_url, expr, timeout_ms) {
+        .Ok(v) => if v == "NOTFOUND" {
+            .Err(fail_msg("no element matches selector $selector"))
+        } else {
+            .Ok(v)
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Wait for a selector to appear or for `ms` milliseconds to pass.
+pub fn cdp_wait(ws_url: str, selector: Option<str>, ms: Option<u64>, timeout_ms: u64) -> Result<str, Fail>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    match ms {
+        .Some(ms_v) => {
+            let capped: u64 = if ms_v > timeout_ms { timeout_ms } else { ms_v }
+            std.time.sleep(std.time.millis(capped.to_i64()))
+            return .Ok("waited ${capped} ms")
+        }
+        .None => (),
+    }
+    match selector {
+        .None => .Err(fail_msg("browser_wait needs selector or ms")),
+        .Some(sel_v) => {
+            let sel: str = std.json.encode(sel_v.clone())
+            let expr = "!!document.querySelector(${sel})"
+            let start: u64 = std.perf.now_ns()
+            loop {
+                match cdp_eval(ws_url, expr, 5_000u64) {
+                    .Ok(v) => if v == "true" {
+                        let now: u64 = std.perf.now_ns()
+                        let elapsed: u64 = (now - start) / 1_000_000u64
+                        return .Ok("selector $sel_v matched after ${elapsed} ms")
+                    },
+                    .Err(_) => (),
+                }
+                let now: u64 = std.perf.now_ns()
+                if (now - start) / 1_000_000 >= timeout_ms {
+                    return .Err(fail_msg("timed out after ${timeout_ms} ms waiting for selector $sel_v"))
+                }
+                std.time.sleep(std.time.millis(50))
+            }
+        }
+    }
+}
+
+/// `Page.captureScreenshot` → base64 → PNG file on disk.
+pub fn cdp_screenshot(ws_url: str, path: str, full_page: bool, timeout_ms: u64) -> Result<str, Fail>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.sys.Fs } {
+    let params = std.json.encode(ScreenshotParams { format: "png", capture_beyond_viewport: .Some(full_page) })
+    match cdp_call(ws_url, "Page.captureScreenshot", params, timeout_ms) {
+        .Ok(resp) => {
+            let perr: str = response_error(resp)
+            if !perr.is_empty() {
+                return .Err(fail_msg("Page.captureScreenshot failed: ${perr}"))
+            }
+            let data_r: Result<str, Fail> = try {
+                let c = std.json.Cursor.new(resp)
+                let result: std.json.Cursor = c.field("result")?
+                .Ok(result.opt_str("data")? ?? "")
+            } catch {
+                std.json.Bad { .. } => .Err(fail_msg("CDP screenshot response is not valid JSON")),
+            }
+            let data: str = match data_r {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e) }
+            }
+            if data.is_empty() {
+                return .Err(fail_msg("CDP returned an empty screenshot"))
+            }
+            let encoded: [u8] = data
+            let decoded: Result<Vec<u8>, Fail> = try {
+                .Ok(std.enc.base64_decode_vec(encoded, .Standard)?)
+            } catch {
+                std.Malformed { .. } => .Err(fail_msg("CDP screenshot base64 is malformed")),
+            }
+            let bytes: Vec<u8> = match decoded {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e) }
+            }
+            let n: u64 = bytes.len()
+            let wr: Result<(), Fail> = try {
+                std.sys.Fs.write_atomic(path.clone(), bytes.view_of())?
+                .Ok(())
+            } catch {
+                std.sys.IoError { .. } => .Err(fail_msg("cannot write screenshot to $path")),
+            }
+            match wr {
+                .Ok(_) => .Ok("saved $path (${n} bytes PNG)"),
+                .Err(e) => .Err(e),
+            }
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+test "CdpTab decodes /json/new and /json/list payloads" {
+    let tab: CdpTab = std.json.decode<CdpTab>("{\"description\":\"\",\"devtoolsFrontendUrl\":\"/devtools/inspector.html?ws=x\",\"id\":\"ABC\",\"title\":\"Example\",\"type\":\"page\",\"url\":\"https://example.com/\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:9222/devtools/page/ABC\"}")?
+    assert tab.id == "ABC"
+    assert tab.kind == "page"
+    assert tab.ws_url == "ws://127.0.0.1:9222/devtools/page/ABC"
+    let list: Vec<CdpTab> = std.json.decode<Vec<CdpTab>>("[{\"id\":\"A\",\"type\":\"page\",\"url\":\"https://a/\"},{\"id\":\"B\",\"type\":\"page\",\"url\":\"https://b/\",\"webSocketDebuggerUrl\":\"ws://x/B\"}]")?
+    assert list.len() == 2u64
+    assert list[1].ws_url == "ws://x/B"
+}
+
+test "CdpRequest encodes id, method and raw params" {
+    let req = CdpRequest { id: 1u64, method: "Page.navigate", params: std.json.encode(NavigateParams { url: "https://example.com".clone() }) }
+    assert std.json.encode(req) == "{\"id\":1,\"method\":\"Page.navigate\",\"params\":{\"url\":\"https://example.com\"}}"
+    let ev = EvalParams { expression: "1+2".clone(), return_by_value: true, await_promise: true }
+    assert std.json.encode(ev) == "{\"expression\":\"1+2\",\"returnByValue\":true,\"awaitPromise\":true}"
+    let shot = ScreenshotParams { format: "png".clone(), capture_beyond_viewport: .Some(true) }
+    assert std.json.encode(shot) == "{\"format\":\"png\",\"captureBeyondViewport\":true}"
+    let vp = ViewportParams { width: 1280u64, height: 900u64, device_scale_factor: 1u64, mobile: false }
+    assert std.json.encode(vp) == "{\"width\":1280,\"height\":900,\"deviceScaleFactor\":1,\"mobile\":false}"
+}
+
+test "eval_result_text reads strings, numbers, objects, undefined and exceptions" {
+    let s: Result<str, Fail> = eval_result_text("{\"id\":1,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"Example Domain\"}}}")
+    assert s == .Ok("Example Domain")
+    let n: Result<str, Fail> = eval_result_text("{\"id\":1,\"result\":{\"result\":{\"type\":\"number\",\"value\":3,\"description\":\"3\"}}}")
+    assert n == .Ok("3")
+    let b: Result<str, Fail> = eval_result_text("{\"id\":1,\"result\":{\"result\":{\"type\":\"boolean\",\"value\":false}}}")
+    assert b == .Ok("false")
+    let o: Result<str, Fail> = eval_result_text("{\"id\":1,\"result\":{\"result\":{\"type\":\"object\",\"value\":{\"a\":1}}}}")
+    assert o == .Ok("{\"a\":1}")
+    let u: Result<str, Fail> = eval_result_text("{\"id\":1,\"result\":{\"result\":{\"type\":\"undefined\"}}}")
+    assert u == .Ok("undefined")
+    let exc: Result<str, Fail> = eval_result_text("{\"id\":1,\"result\":{\"exceptionDetails\":{\"text\":\"Uncaught\",\"exception\":{\"description\":\"ReferenceError: x is not defined\"}}}}")
+    match exc {
+        .Err(e) => assert std.text.contains(e.message, "ReferenceError"),
+        .Ok(_) => assert false,
+    }
+    let perr: Result<str, Fail> = eval_result_text("{\"id\":1,\"error\":{\"code\":-32000,\"message\":\"Target closed\"}}")
+    match perr {
+        .Err(e) => assert std.text.contains(e.message, "Target closed"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "pick_tab prefers the requested id and defaults to the last page" {
+    let tabs: Vec<CdpTab> = [
+        CdpTab { id: "AAA".clone(), title: "a".clone(), url: "https://a/".clone(), ws_url: "ws://a".clone(), kind: "page".clone() },
+        CdpTab { id: "BBB".clone(), title: "b".clone(), url: "https://b/".clone(), ws_url: "ws://b".clone(), kind: "page".clone() },
+        CdpTab { id: "WRK".clone(), title: "w".clone(), url: "".clone(), ws_url: "ws://w".clone(), kind: "service_worker".clone() },
+    ].to_vec()
+    match pick_tab(tabs.clone(), .None) {
+        .Ok(t) => assert t.id == "BBB",
+        .Err(_) => assert false,
+    }
+    match pick_tab(tabs.clone(), .Some("AAA".clone())) {
+        .Ok(t) => assert t.id == "AAA",
+        .Err(_) => assert false,
+    }
+    match pick_tab(tabs.clone(), .Some("B".clone())) {
+        .Ok(t) => assert t.id == "BBB",
+        .Err(_) => assert false,
+    }
+    match pick_tab(tabs.clone(), .Some("ZZZ".clone())) {
+        .Ok(_) => assert false,
+        .Err(_) => assert true,
+    }
+    match pick_tab(Vec.new<CdpTab>(), .None) {
+        .Ok(_) => assert false,
+        .Err(e) => assert std.text.contains(e.message, "no open browser tabs"),
+    }
+}
+
+test "push_percent encodes a URL for /json/new" {
+    let q = ""
+    std.enc.push_percent(mut q, "https://example.com/?a=1", .Query)
+    assert q == "https://example.com/?a%3D1"
+    let q2 = ""
+    std.enc.push_percent(mut q2, "data:text/html,<h1>hi</h1>", .Query)
+    assert std.text.contains(q2, "%3C")
+}
